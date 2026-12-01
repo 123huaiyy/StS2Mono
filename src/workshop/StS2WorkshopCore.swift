@@ -235,7 +235,7 @@ final class StS2SteamAccount: ObservableObject {
     @Published private(set) var checkingLicense: Bool = false
     @Published var licenseError: String?
 
-    private let session = SteamCMSession()
+    private let session = SteamSession()
     private lazy var fetcher = SteamLibraryFetcher(session: session)
     private lazy var downloader = DepotDownloader(session: session)
     private var observer: NSObjectProtocol?

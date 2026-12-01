@@ -10,7 +10,6 @@
 import Foundation
 
 /// Manages the authenticated Steam session: login, heartbeat, reconnection, message routing.
-@Observable
 @MainActor
 class SteamSession {
     // MARK: - Published State

@@ -156,12 +156,18 @@ def pack_app(source_ipa, game, out, release_info, version=VERSION, bundle_id=BUN
 
 
 def pack_dotnet(previous_dotnet, mono, game_assembly, game_fixes, out, extra_assemblies=None):
-    replacements = {
+    replacements = {}
+    mono_dotnet = mono / "dotnet"
+    if mono_dotnet.is_dir():
+        for item in sorted(mono_dotnet.iterdir()):
+            if item.is_file() and not item.name.endswith(".pdb"):
+                replacements["dotnet/" + item.name] = item
+    replacements.update({
         "dotnet/sts2.dll": game_assembly,
         "dotnet/StS2Mono.GameFixes.dll": game_fixes,
         "dotnet/0Harmony.dll": mono / "dotnet/0Harmony.dll",
         "dotnet/StS2Mono.Harmony.dll": mono / "dotnet/StS2Mono.Harmony.dll",
-    }
+    })
     if extra_assemblies:
         for dll in extra_assemblies:
             replacements["dotnet/" + dll.name] = dll

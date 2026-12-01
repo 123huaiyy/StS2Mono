@@ -31,8 +31,12 @@ enum MadeiraConfig {
         UserDefaults.standard.string(forKey: prefix + key)
     }
 
-    static func set(_ key: String, _ value: String) {
-        UserDefaults.standard.set(value, forKey: prefix + key)
+    static func set(_ key: String, _ value: String?) {
+        if let value {
+            UserDefaults.standard.set(value, forKey: prefix + key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: prefix + key)
+        }
     }
 }
 
@@ -66,25 +70,6 @@ enum SteamInstallFiles {
         guard !cleaned.isEmpty, cleaned != ".", cleaned != "..", !cleaned.contains(":"),
               !cleaned.unicodeScalars.contains(where: { $0.value < 0x20 }) else { return "app" }
         return cleaned
-    }
-}
-
-extension URL {
-    nonisolated var freeSpace: Int64? {
-        var target = self
-        let fm = FileManager.default
-        while !fm.fileExists(atPath: target.path), target.path != "/" {
-            target.deleteLastPathComponent()
-        }
-        if let values = try? target.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-           let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
-            return important
-        }
-        if let values = try? target.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
-           let cap = values.volumeAvailableCapacity {
-            return Int64(cap)
-        }
-        return nil
     }
 }
 
