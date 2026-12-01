@@ -105,6 +105,7 @@ echo "Compiling ${#SWIFT_FILES[@]} Swift files for StS2Workshop..."
     -target "arm64-apple-ios${MIN_IOS}" \
     -swift-version 5 \
     -O \
+    -whole-module-optimization \
     -parse-as-library \
     -module-name StS2Workshop \
     -import-objc-header "$ROOT/src/workshop/StS2Workshop-Bridging-Header.h" \
@@ -131,7 +132,7 @@ SWIFT_TOOLCHAIN_LIB="$(dirname "$SWIFTC")/../lib/swift/iphoneos"
     "$MONO_LIB/libmono-component-diagnostics_tracing-stub-static.a" \
     "${NATIVE_LIBS[@]}" \
     -L "$SDK/usr/lib/swift" -L "$SWIFT_TOOLCHAIN_LIB" -Wl,-rpath,/usr/lib/swift \
-    -framework Foundation -framework Security -framework CryptoKit -framework UIKit \
+    -framework Foundation -framework Security -framework CryptoKit -framework Network -framework UIKit \
     -framework SwiftUI -framework Combine -framework CoreImage -framework WebKit -framework Compression \
     -lc++ -lz -llzma -liconv
 codesign --force --sign - "$OUT/StS2Mono.dylib"

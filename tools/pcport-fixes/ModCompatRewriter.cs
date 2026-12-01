@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 4;
+    public const int EngineVersion = 5;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -120,31 +120,27 @@ public static class ModCompatRewriter
             Directory.CreateDirectory(cacheDir);
             string tempOut = cachedDll + ".tmp";
 
-            using var resolver = new DefaultAssemblyResolver();
-            string? modDir = Path.GetDirectoryName(sourceDllPath);
-            if (!string.IsNullOrEmpty(modDir))
-                resolver.AddSearchDirectory(modDir);
-            string? gameDir = Path.GetDirectoryName(resolvedGamePath);
-            if (!string.IsNullOrEmpty(gameDir))
-                resolver.AddSearchDirectory(gameDir);
-            string? fixesDir = Path.GetDirectoryName(resolvedFixesPath);
-            if (!string.IsNullOrEmpty(fixesDir) && !string.Equals(fixesDir, gameDir, StringComparison.OrdinalIgnoreCase))
-                resolver.AddSearchDirectory(fixesDir);
-            string? corlibDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
-            if (!string.IsNullOrEmpty(corlibDir))
-                resolver.AddSearchDirectory(corlibDir);
+            using var resolver = new TolerantAssemblyResolver();
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(sourceDllPath));
+            string? modParent = Path.GetDirectoryName(Path.GetDirectoryName(sourceDllPath) ?? "");
+            AddSearchDirIfExists(resolver, modParent);
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(resolvedGamePath));
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(resolvedFixesPath));
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(typeof(object).Assembly.Location));
+            AddSearchDirIfExists(resolver, AppContext.BaseDirectory);
+            AddModSiblingSearchDirs(resolver);
 
             using var modModule = ModuleDefinition.ReadModule(sourceDllPath, new ReaderParameters
             {
                 AssemblyResolver = resolver,
                 InMemory = true,
-                ReadingMode = ReadingMode.Immediate,
+                ReadingMode = ReadingMode.Deferred,
             });
             using var fixesModule = ModuleDefinition.ReadModule(resolvedFixesPath, new ReaderParameters
             {
                 AssemblyResolver = resolver,
                 InMemory = true,
-                ReadingMode = ReadingMode.Immediate,
+                ReadingMode = ReadingMode.Deferred,
             });
 
             ModuleDefinition gameModule;
@@ -164,7 +160,17 @@ public static class ModCompatRewriter
             result.RewriteCount = edits;
             if (edits > 0)
             {
-                modModule.Write(tempOut);
+                try
+                {
+                    modModule.Write(tempOut);
+                }
+                catch (AssemblyResolutionException)
+                {
+                    // Synthesize lightweight in-memory enum/type metadata stubs for optional missing mod dependencies
+                    // so Cecil's MetadataBuilder.GetConstantType can still serialize rewritten DLLs cleanly.
+                    resolver.SynthesizeMissingStubsForWrite(modModule);
+                    modModule.Write(tempOut);
+                }
                 File.Move(tempOut, cachedDll, overwrite: true);
                 result.LoadedPath = cachedDll;
                 result.WasRewritten = true;
@@ -295,28 +301,36 @@ public static class ModCompatRewriter
 
             // 2B. Adapt virtual overrides whose signatures drifted between versions (e.g. AbstractModel.AfterDeath 4->5 args).
             List<TypeDefinition> modBases = CollectModBaseChain(type, mod);
+            List<TypeDefinition> externalBases = CollectExternalBaseChain(gameBases, out bool fullChainResolved);
+            var allBases = new List<TypeDefinition>(modBases.Count + gameBases.Count + externalBases.Count);
+            allBases.AddRange(modBases);
+            allBases.AddRange(gameBases);
+            allBases.AddRange(externalBases);
+
             foreach (MethodDefinition method in type.Methods.ToList())
             {
                 if (!method.IsVirtual || method.IsNewSlot || method.IsAbstract || !method.HasBody || method.HasGenericParameters)
                     continue;
 
-                if (HasExactVirtualMatch(method, modBases, gameBases))
+                if (HasExactVirtualMatch(method, allBases))
                     continue;
 
                 MethodDefinition? candidate = FindDriftedVirtualBase(method, gameBases);
                 if (candidate != null && !HasExactMethod(type, candidate))
                 {
+                    string origName = method.Name;
                     if (TryAdaptVirtualOverride(mod, type, method, candidate))
                     {
                         edits++;
-                        report.Actions.Add($"自动适配旧版重写方法 {type.Name}.{method.Name} ({method.Parameters.Count}参 -> {candidate.Parameters.Count}参)");
+                        report.Actions.Add($"自动适配旧版重写方法 {type.Name}.{origName} ({method.Parameters.Count}参 -> {candidate.Parameters.Count}参)");
                         continue;
                     }
                 }
 
                 // 2C. Base virtual method was removed in v0.114.0 (e.g. AfterTransformedFrom, PronounSubject).
-                // Turn it into a NewSlot virtual so Mono vtable construction never fails.
-                if (candidate == null && !HasAnyVirtualWithName(method.Name, modBases, gameBases))
+                // ONLY turn it into a NewSlot virtual if the ENTIRE base chain resolved up to System.Object,
+                // so we never falsely break Godot.Node / Control / System.Object overrides!
+                if (fullChainResolved && candidate == null && !HasAnyVirtualWithName(method.Name, allBases))
                 {
                     method.IsNewSlot = true;
                     edits++;
@@ -352,6 +366,31 @@ public static class ModCompatRewriter
         EmitSafeReturnValue(mod, impl.Body, il, retType);
         il.Emit(OpCodes.Ret);
         targetType.Methods.Add(impl);
+
+        // If this abstract method is a property accessor, also attach a matching PropertyDefinition so reflection & Harmony see it cleanly.
+        if (abs.IsSpecialName && abs.Name.StartsWith("get_", StringComparison.Ordinal) && abs.Parameters.Count == 0)
+        {
+            string propName = abs.Name[4..];
+            PropertyDefinition? prop = targetType.Properties.FirstOrDefault(p => p.Name == propName);
+            if (prop == null)
+            {
+                prop = new PropertyDefinition(propName, Mono.Cecil.PropertyAttributes.None, retType);
+                targetType.Properties.Add(prop);
+            }
+            prop.GetMethod = impl;
+        }
+        else if (abs.IsSpecialName && abs.Name.StartsWith("set_", StringComparison.Ordinal) && abs.Parameters.Count == 1)
+        {
+            string propName = abs.Name[4..];
+            TypeReference propType = impl.Parameters[0].ParameterType;
+            PropertyDefinition? prop = targetType.Properties.FirstOrDefault(p => p.Name == propName);
+            if (prop == null)
+            {
+                prop = new PropertyDefinition(propName, Mono.Cecil.PropertyAttributes.None, propType);
+                targetType.Properties.Add(prop);
+            }
+            prop.SetMethod = impl;
+        }
         return true;
     }
 
@@ -1001,17 +1040,63 @@ public static class ModCompatRewriter
 
             cachedGameModule?.Dispose();
             var resolver = new DefaultAssemblyResolver();
-            string? dir = Path.GetDirectoryName(gameDllPath);
-            if (!string.IsNullOrEmpty(dir))
-                resolver.AddSearchDirectory(dir);
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(gameDllPath));
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(typeof(Godot.Node).Assembly.Location));
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(typeof(object).Assembly.Location));
+            AddSearchDirIfExists(resolver, AppContext.BaseDirectory);
+            AddSearchDirIfExists(resolver, ModControlStore.DotnetDir);
             cachedGameModule = ModuleDefinition.ReadModule(gameDllPath, new ReaderParameters
             {
                 AssemblyResolver = resolver,
                 InMemory = true,
-                ReadingMode = ReadingMode.Immediate,
+                ReadingMode = ReadingMode.Deferred,
             });
             cachedGamePath = gameDllPath;
             cachedGameHash = ComputeFileHash16(gameDllPath);
+        }
+    }
+
+    private static void AddSearchDirIfExists(BaseAssemblyResolver resolver, string? dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return;
+        if (!resolver.GetSearchDirectories().Any(d => string.Equals(d, dir, StringComparison.OrdinalIgnoreCase)))
+            resolver.AddSearchDirectory(dir);
+    }
+
+    private static void AddModSiblingSearchDirs(BaseAssemblyResolver resolver)
+    {
+        try
+        {
+            string modsDir = ModControlStore.ModsDir;
+            if (!Directory.Exists(modsDir))
+                return;
+            AddSearchDirIfExists(resolver, modsDir);
+            foreach (string sub in Directory.EnumerateDirectories(modsDir))
+            {
+                string name = Path.GetFileName(sub);
+                if (name.StartsWith(".", StringComparison.Ordinal))
+                    continue;
+                AddSearchDirIfExists(resolver, sub);
+            }
+        }
+        catch
+        {
+            // Ignore directory enumeration failures.
+        }
+    }
+
+    private static TypeDefinition? SafeResolve(TypeReference? tr)
+    {
+        if (tr == null)
+            return null;
+        try
+        {
+            return tr.Resolve();
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -1098,10 +1183,12 @@ public static class ModCompatRewriter
             if (TargetsAssembly(cur, "sts2"))
             {
                 TypeDefinition? gameType = FindGameType(game, cur);
-                while (gameType != null && guard++ < 32)
+                while (gameType != null && gameType.Module == game && guard++ < 32)
                 {
                     result.Add(gameType);
-                    gameType = ResolveBaseType(gameType);
+                    gameType = gameType.BaseType?.Scope == game
+                        ? game.GetType(gameType.BaseType.GetElementType().FullName)
+                        : null;
                 }
                 break;
             }
@@ -1134,13 +1221,38 @@ public static class ModCompatRewriter
         return result;
     }
 
+    private static List<TypeDefinition> CollectExternalBaseChain(List<TypeDefinition> gameBases, out bool chainComplete)
+    {
+        var result = new List<TypeDefinition>();
+        chainComplete = false;
+        if (gameBases.Count == 0)
+            return result;
+
+        TypeReference? curRef = gameBases[^1].BaseType;
+        int guard = 0;
+        while (curRef != null && guard++ < 24)
+        {
+            TypeDefinition? resolved = SafeResolve(curRef);
+            if (resolved == null)
+            {
+                chainComplete = false;
+                return result;
+            }
+            result.Add(resolved);
+            curRef = resolved.BaseType;
+        }
+
+        chainComplete = curRef == null;
+        return result;
+    }
+
     private static TypeDefinition? ResolveBaseType(TypeDefinition td)
     {
         if (td.BaseType == null)
             return null;
         if (td.BaseType.Scope == td.Module)
             return td.Module.GetType(td.BaseType.GetElementType().FullName);
-        return null;
+        return SafeResolve(td.BaseType);
     }
 
     private static List<MethodDefinition> CollectUnimplementedGameAbstracts(
@@ -1178,6 +1290,31 @@ public static class ModCompatRewriter
         return missing;
     }
 
+    private static string CanonicalTypeKey(TypeReference tr)
+    {
+        switch (tr)
+        {
+            case GenericParameter gp:
+                return gp.Type == GenericParameterType.Method ? $"!!{gp.Position}" : $"!{gp.Position}";
+            case GenericInstanceType git:
+                return $"{CanonicalTypeKey(git.ElementType)}<{string.Join(",", git.GenericArguments.Select(CanonicalTypeKey))}>";
+            case ArrayType at:
+                return $"{CanonicalTypeKey(at.ElementType)}[{(at.Rank > 1 ? new string(',', at.Rank - 1) : "")}]";
+            case ByReferenceType brt:
+                return $"{CanonicalTypeKey(brt.ElementType)}&";
+            case PointerType pt:
+                return $"{CanonicalTypeKey(pt.ElementType)}*";
+            case RequiredModifierType rmt:
+                return CanonicalTypeKey(rmt.ElementType);
+            case OptionalModifierType omt:
+                return CanonicalTypeKey(omt.ElementType);
+            case PinnedType pin:
+                return CanonicalTypeKey(pin.ElementType);
+            default:
+                return StripModReq(tr.FullName);
+        }
+    }
+
     private static string MethodSignatureKey(MethodReference m)
     {
         var sb = new StringBuilder();
@@ -1185,7 +1322,7 @@ public static class ModCompatRewriter
         for (int i = 0; i < m.Parameters.Count; i++)
         {
             if (i > 0) sb.Append(',');
-            sb.Append(StripModReq(m.Parameters[i].ParameterType.FullName));
+            sb.Append(CanonicalTypeKey(m.Parameters[i].ParameterType));
         }
         sb.Append(')');
         return sb.ToString();
@@ -1200,17 +1337,17 @@ public static class ModCompatRewriter
         return fullName;
     }
 
-    private static bool HasExactVirtualMatch(MethodDefinition m, List<TypeDefinition> modBases, List<TypeDefinition> gameBases)
+    private static bool HasExactVirtualMatch(MethodDefinition m, List<TypeDefinition> allBases)
     {
         string key = MethodSignatureKey(m);
-        foreach (TypeDefinition b in modBases.Concat(gameBases))
+        foreach (TypeDefinition b in allBases)
             if (b.Methods.Any(x => x.IsVirtual && MethodSignatureKey(x) == key))
                 return true;
         return false;
     }
 
-    private static bool HasAnyVirtualWithName(string name, List<TypeDefinition> modBases, List<TypeDefinition> gameBases) =>
-        modBases.Concat(gameBases).Any(b => b.Methods.Any(x => x.IsVirtual && x.Name == name));
+    private static bool HasAnyVirtualWithName(string name, List<TypeDefinition> allBases) =>
+        allBases.Any(b => b.Methods.Any(x => x.IsVirtual && x.Name == name));
 
     private static bool HasExactMethod(TypeDefinition t, MethodDefinition m)
     {
@@ -1242,18 +1379,40 @@ public static class ModCompatRewriter
     private static bool HasExactMatchingMethodInHierarchy(TypeDefinition startType, MethodReference callRef)
     {
         string key = MethodSignatureKey(callRef);
-        string retKey = StripModReq(callRef.ReturnType.FullName);
+        string retKey = CanonicalTypeKey(callRef.ReturnType);
         int reqGen = callRef is GenericInstanceMethod gim ? gim.GenericArguments.Count : callRef.GenericParameters.Count;
-        for (TypeDefinition? cur = startType; cur != null; cur = ResolveBaseType(cur))
+
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<TypeDefinition>();
+        queue.Enqueue(startType);
+
+        while (queue.Count > 0)
         {
+            TypeDefinition cur = queue.Dequeue();
+            if (!visited.Add(cur.FullName))
+                continue;
+
             foreach (MethodDefinition m in cur.Methods)
             {
                 if (m.HasThis == callRef.HasThis
                     && m.GenericParameters.Count == reqGen
                     && MethodSignatureKey(m) == key
-                    && StripModReq(m.ReturnType.FullName) == retKey)
+                    && CanonicalTypeKey(m.ReturnType) == retKey)
                 {
                     return true;
+                }
+            }
+
+            TypeDefinition? baseDef = ResolveBaseType(cur);
+            if (baseDef != null)
+                queue.Enqueue(baseDef);
+            if (cur.IsInterface)
+            {
+                foreach (InterfaceImplementation iface in cur.Interfaces)
+                {
+                    TypeDefinition? ifaceDef = SafeResolve(iface.InterfaceType);
+                    if (ifaceDef != null)
+                        queue.Enqueue(ifaceDef);
                 }
             }
         }
@@ -1289,20 +1448,37 @@ public static class ModCompatRewriter
     }
 
     private static bool TypesEquivalentForOverride(TypeReference a, TypeReference b) =>
-        StripModReq(a.FullName) == StripModReq(b.FullName);
+        CanonicalTypeKey(a) == CanonicalTypeKey(b);
 
     private static int TypeCompatScore(TypeReference requested, TypeReference actual, bool isParam)
     {
-        string ra = StripModReq(requested.FullName);
-        string rb = StripModReq(actual.FullName);
+        string ra = CanonicalTypeKey(requested);
+        string rb = CanonicalTypeKey(actual);
         if (ra == rb)
             return 0;
 
         if (requested.IsByReference || actual.IsByReference)
             return -1;
 
-        if (requested.IsGenericParameter && actual.IsGenericParameter)
-            return ((GenericParameter)requested).Position == ((GenericParameter)actual).Position ? 0 : -1;
+        if (requested is GenericParameter rgp && actual is GenericParameter agp)
+            return (rgp.Type == agp.Type && rgp.Position == agp.Position) ? 0 : -1;
+
+        if (requested is GenericInstanceType rgit && actual is GenericInstanceType agit)
+        {
+            if (CanonicalTypeKey(rgit.ElementType) == CanonicalTypeKey(agit.ElementType)
+                && rgit.GenericArguments.Count == agit.GenericArguments.Count)
+            {
+                int total = 0;
+                for (int i = 0; i < rgit.GenericArguments.Count; i++)
+                {
+                    int sub = TypeCompatScore(rgit.GenericArguments[i], agit.GenericArguments[i], isParam);
+                    if (sub < 0)
+                        return -1;
+                    total += sub;
+                }
+                return total;
+            }
+        }
 
         // Interface / class hierarchy widening (e.g. CombatState -> ICombatState, RunState -> IRunState)
         if (!requested.IsValueType && !actual.IsValueType)
@@ -1311,19 +1487,12 @@ public static class ModCompatRewriter
                 return 2;
             if (isParam && (rb.EndsWith(".I" + requested.Name, StringComparison.Ordinal) || ra == "System.Object"))
                 return 1;
-            try
+            TypeDefinition? rDef = SafeResolve(requested);
+            TypeDefinition? aDef = SafeResolve(actual);
+            if (rDef != null && aDef != null)
             {
-                TypeDefinition? rDef = requested.Resolve();
-                TypeDefinition? aDef = actual.Resolve();
-                if (rDef != null && aDef != null)
-                {
-                    if (isParam ? IsAssignableTo(rDef, aDef) : IsAssignableTo(aDef, rDef))
-                        return 1;
-                }
-            }
-            catch
-            {
-                // Unresolved assembly reference.
+                if (isParam ? IsAssignableTo(rDef, aDef) : IsAssignableTo(aDef, rDef))
+                    return 1;
             }
         }
 
@@ -1340,12 +1509,12 @@ public static class ModCompatRewriter
             return true;
         if (baseOrIface.IsInterface)
         {
-            for (TypeDefinition? cur = derived; cur != null; cur = cur.BaseType?.Resolve())
+            for (TypeDefinition? cur = derived; cur != null; cur = SafeResolve(cur.BaseType))
                 if (cur.Interfaces.Any(i => i.InterfaceType.FullName == baseOrIface.FullName))
                     return true;
             return false;
         }
-        for (TypeDefinition? cur = derived.BaseType?.Resolve(); cur != null; cur = cur.BaseType?.Resolve())
+        for (TypeDefinition? cur = SafeResolve(derived.BaseType); cur != null; cur = SafeResolve(cur.BaseType))
             if (cur.FullName == baseOrIface.FullName)
                 return true;
         return false;
@@ -1355,14 +1524,7 @@ public static class ModCompatRewriter
     {
         if (tr.MetadataType is MetadataType.Int32 or MetadataType.UInt32 or MetadataType.Int16 or MetadataType.UInt16 or MetadataType.Byte or MetadataType.SByte)
             return true;
-        try
-        {
-            return tr.Resolve()?.IsEnum == true;
-        }
-        catch
-        {
-            return false;
-        }
+        return SafeResolve(tr)?.IsEnum == true;
     }
 
     private static bool CanSupplyDefaultForParameter(ParameterDefinition p)
@@ -1377,7 +1539,26 @@ public static class ModCompatRewriter
 
     private static MethodReference ImportTargetCall(ModuleDefinition mod, MethodReference oldCall, MethodDefinition newTarget)
     {
-        MethodReference imported = mod.ImportReference(newTarget);
+        MethodReference imported;
+        if (oldCall.DeclaringType is GenericInstanceType oldDeclGit)
+        {
+            MethodReference open = mod.ImportReference(newTarget);
+            imported = new MethodReference(open.Name, open.ReturnType, oldDeclGit)
+            {
+                HasThis = open.HasThis,
+                ExplicitThis = open.ExplicitThis,
+                CallingConvention = open.CallingConvention,
+            };
+            foreach (ParameterDefinition p in open.Parameters)
+                imported.Parameters.Add(new ParameterDefinition(p.Name, p.Attributes, p.ParameterType));
+            foreach (GenericParameter gp in open.GenericParameters)
+                imported.GenericParameters.Add(new GenericParameter(gp.Name, imported));
+        }
+        else
+        {
+            imported = mod.ImportReference(newTarget);
+        }
+
         if (oldCall is GenericInstanceMethod oldGim && newTarget.HasGenericParameters)
         {
             var newGim = new GenericInstanceMethod(imported);
@@ -1586,5 +1767,149 @@ public static class ModCompatRewriter
             return;
         }
         il.Emit(OpCodes.Initobj, elemType);
+    }
+
+    private sealed class TolerantAssemblyResolver : DefaultAssemblyResolver
+    {
+        private readonly Dictionary<string, AssemblyDefinition> syntheticStubs = new(StringComparer.OrdinalIgnoreCase);
+
+        public override AssemblyDefinition Resolve(AssemblyNameReference name, ReaderParameters parameters)
+        {
+            try
+            {
+                return base.Resolve(name, parameters);
+            }
+            catch (AssemblyResolutionException)
+            {
+                if (syntheticStubs.TryGetValue(name.Name, out AssemblyDefinition? stub))
+                    return stub;
+                throw;
+            }
+        }
+
+        public void SynthesizeMissingStubsForWrite(ModuleDefinition mod)
+        {
+            // Map (assemblyName, fullTypeName) -> underlying primitive constant value (if used as an enum constant)
+            var constantSamples = new Dictionary<(string Asm, string FullName), object?>();
+            var missingRefs = new List<(string Asm, TypeReference Ref)>();
+
+            void RecordConstant(TypeReference tr, object? constant)
+            {
+                TypeReference elem = tr.GetElementType();
+                if (elem.Scope is AssemblyNameReference anr)
+                {
+                    var key = (anr.Name, elem.FullName);
+                    if (!constantSamples.ContainsKey(key) || constant != null)
+                        constantSamples[key] = constant;
+                }
+            }
+
+            foreach (TypeDefinition t in AllTypes(mod.Types))
+            {
+                foreach (FieldDefinition f in t.Fields)
+                    if (f.HasConstant) RecordConstant(f.FieldType, f.Constant);
+                foreach (PropertyDefinition p in t.Properties)
+                    if (p.HasConstant) RecordConstant(p.PropertyType, p.Constant);
+                foreach (MethodDefinition m in t.Methods)
+                    foreach (ParameterDefinition p in m.Parameters)
+                        if (p.HasConstant) RecordConstant(p.ParameterType, p.Constant);
+            }
+
+            foreach (TypeReference tr in mod.GetTypeReferences())
+            {
+                if (tr.Scope is not AssemblyNameReference anr)
+                    continue;
+                if (syntheticStubs.ContainsKey(anr.Name))
+                {
+                    missingRefs.Add((anr.Name, tr));
+                    continue;
+                }
+                try
+                {
+                    base.Resolve(anr, new ReaderParameters());
+                }
+                catch (AssemblyResolutionException)
+                {
+                    var stubAsm = AssemblyDefinition.CreateAssembly(
+                        new AssemblyNameDefinition(anr.Name, anr.Version ?? new Version(1, 0, 0, 0)),
+                        anr.Name,
+                        ModuleKind.Dll);
+                    syntheticStubs[anr.Name] = stubAsm;
+                    missingRefs.Add((anr.Name, tr));
+                }
+            }
+
+            foreach ((string asmName, TypeReference tr) in missingRefs)
+            {
+                AssemblyDefinition stubAsm = syntheticStubs[asmName];
+                ModuleDefinition stubMod = stubAsm.MainModule;
+                if (stubMod.GetType(tr.FullName) != null)
+                    continue;
+
+                bool isEnumConstant = constantSamples.TryGetValue((asmName, tr.FullName), out object? sample);
+                EnsureStubType(stubMod, tr, isEnumConstant, sample);
+            }
+        }
+
+        private static TypeDefinition EnsureStubType(ModuleDefinition stubMod, TypeReference tr, bool isEnum, object? constantSample)
+        {
+            TypeDefinition? existing = stubMod.GetType(tr.FullName);
+            if (existing != null)
+                return existing;
+
+            TypeReference baseType = isEnum
+                ? stubMod.ImportReference(typeof(Enum))
+                : (tr.IsValueType ? stubMod.ImportReference(typeof(ValueType)) : stubMod.TypeSystem.Object);
+
+            Mono.Cecil.TypeAttributes attrs = tr.IsNested
+                ? Mono.Cecil.TypeAttributes.NestedPublic
+                : Mono.Cecil.TypeAttributes.Public;
+            if (isEnum || tr.IsValueType)
+                attrs |= Mono.Cecil.TypeAttributes.Sealed;
+
+            var td = new TypeDefinition(tr.IsNested ? "" : tr.Namespace, tr.Name, attrs, baseType);
+            if (isEnum)
+            {
+                TypeReference underlying = MapConstantUnderlyingType(stubMod, constantSample);
+                td.Fields.Add(new FieldDefinition(
+                    "value__",
+                    Mono.Cecil.FieldAttributes.Public | Mono.Cecil.FieldAttributes.SpecialName | Mono.Cecil.FieldAttributes.RTSpecialName,
+                    underlying));
+            }
+
+            if (tr.IsNested && tr.DeclaringType != null)
+            {
+                TypeDefinition parent = EnsureStubType(stubMod, tr.DeclaringType, isEnum: false, constantSample: null);
+                parent.NestedTypes.Add(td);
+            }
+            else
+            {
+                stubMod.Types.Add(td);
+            }
+            return td;
+        }
+
+        private static TypeReference MapConstantUnderlyingType(ModuleDefinition stubMod, object? sample) => sample switch
+        {
+            byte => stubMod.TypeSystem.Byte,
+            sbyte => stubMod.TypeSystem.SByte,
+            short => stubMod.TypeSystem.Int16,
+            ushort => stubMod.TypeSystem.UInt16,
+            uint => stubMod.TypeSystem.UInt32,
+            long => stubMod.TypeSystem.Int64,
+            ulong => stubMod.TypeSystem.UInt64,
+            _ => stubMod.TypeSystem.Int32,
+        };
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                foreach (AssemblyDefinition stub in syntheticStubs.Values)
+                    stub.Dispose();
+                syntheticStubs.Clear();
+            }
+            base.Dispose(disposing);
+        }
     }
 }
