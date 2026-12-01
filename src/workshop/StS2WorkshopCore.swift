@@ -331,6 +331,12 @@ final class StS2SteamAccount: ObservableObject {
 
 // MARK: - Workshop Download & Subscription Model
 
+struct ResolvedWorkshopDependencies: Equatable, Sendable {
+    var orderedIDs: [UInt64] = []
+    var directIDs: Set<UInt64> = []
+    var items: [UInt64: SteamWorkshopItem] = [:]
+}
+
 @MainActor
 final class StS2WorkshopModel: ObservableObject {
     static let shared = StS2WorkshopModel()
@@ -383,12 +389,86 @@ final class StS2WorkshopModel: ObservableObject {
     }
 
     func isOnDisk(_ item: SteamWorkshopItem) -> Bool {
+        isOnDiskID(item.id)
+    }
+
+    func isOnDiskID(_ id: UInt64) -> Bool {
         guard let steamApps = steam.workshopSteamApps else { return false }
-        return record.isOnDisk(item.id, steamApps: steamApps)
+        return record.isOnDisk(id, steamApps: steamApps)
     }
 
     func isSubscribed(_ item: SteamWorkshopItem) -> Bool {
-        subscribed?.contains(where: { $0.id == item.id }) ?? false
+        isSubscribedID(item.id)
+    }
+
+    func isSubscribedID(_ id: UInt64) -> Bool {
+        subscribed?.contains(where: { $0.id == id }) ?? false
+    }
+
+    func ensureSubscribedLoaded() async {
+        guard steam.workshopReady else { return }
+        if subscribed == nil && !loading {
+            await refresh()
+        }
+    }
+
+    func cachedItem(id: UInt64) -> SteamWorkshopItem? {
+        if let hit = subscribed?.first(where: { $0.id == id }) { return hit }
+        if let hit = unsubscribedInstalled.first(where: { $0.id == id }) { return hit }
+        return nil
+    }
+
+    /// Resolves direct prerequisites (and transitive prerequisites for non-collection mods)
+    /// in breadth-first order so the UI can show installable dependencies and detect already-subscribed ones.
+    func resolveDependencies(for root: SteamWorkshopItem, maxDepth: Int = 3, maxCount: Int = 50) async throws -> ResolvedWorkshopDependencies {
+        guard let direct = root.childIDs, !direct.isEmpty else {
+            return ResolvedWorkshopDependencies()
+        }
+        let depthLimit = root.isCollection ? 1 : max(1, maxDepth)
+        var resolved = ResolvedWorkshopDependencies()
+        resolved.directIDs = Set(direct)
+        var visited: Set<UInt64> = [0, root.id]
+        var wave: [UInt64] = direct.filter { visited.insert($0).inserted }
+        var depth = 1
+
+        while !wave.isEmpty && depth <= depthLimit && resolved.orderedIDs.count < maxCount {
+            try Task.checkCancellation()
+            let remaining = maxCount - resolved.orderedIDs.count
+            let batch = Array(wave.prefix(remaining))
+            resolved.orderedIDs.append(contentsOf: batch)
+
+            let fetched = try await details(ids: batch, full: depth < depthLimit)
+            for dep in fetched {
+                resolved.items[dep.id] = dep
+            }
+
+            if depth >= depthLimit || resolved.orderedIDs.count >= maxCount {
+                break
+            }
+
+            var nextWave: [UInt64] = []
+            for id in batch {
+                guard let dep = resolved.items[id], !dep.isCollection, let subIDs = dep.childIDs else { continue }
+                for subID in subIDs where visited.insert(subID).inserted {
+                    nextWave.append(subID)
+                }
+            }
+            wave = nextWave
+            depth += 1
+        }
+        return resolved
+    }
+
+    func subscribeAndDownloadAll(_ items: [SteamWorkshopItem]) async {
+        var seen = Set<UInt64>()
+        for item in items where seen.insert(item.id).inserted {
+            guard item.downloadable else { continue }
+            if !isSubscribed(item) {
+                await subscribe(item)
+            } else if !isOnDisk(item) || record.needsUpdate(item) {
+                download(item)
+            }
+        }
     }
 
     var pending: [SteamWorkshopItem] {
@@ -675,7 +755,10 @@ struct DiscoveredMod: Identifiable, Hashable {
     var hasDll: Bool
     var hasPck: Bool
     var isWorkshop: Bool
+    var workshopID: UInt64?
     var folderPath: String
+
+    var isRecognizedWorkshop: Bool { isWorkshop || workshopID != nil }
 }
 
 @MainActor
@@ -743,6 +826,77 @@ final class StS2ModManagerModel: ObservableObject {
         return report.mods.first(where: { $0.key.caseInsensitiveCompare(modId) == .orderedSame })?.value
     }
 
+    private static func parseWorkshopIDValue(_ raw: Any?) -> UInt64? {
+        if let n = raw as? UInt64, n > 0 { return n }
+        if let n = raw as? Int, n > 0 { return UInt64(n) }
+        if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            let v = n.uint64Value
+            if v > 0 { return v }
+        }
+        if let s = raw as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let v = UInt64(trimmed), v > 0 { return v }
+        }
+        return nil
+    }
+
+    private static func workshopIDFromFolderName(_ name: String) -> UInt64? {
+        if name.hasPrefix(StS2Workshop.workshopLinkPrefix) {
+            let suffix = String(name.dropFirst(StS2Workshop.workshopLinkPrefix.count))
+            if let v = UInt64(suffix), v > 0 { return v }
+        }
+        // PC Steam Workshop folders copied directly into Documents/mods/<PublishedFileID>
+        if name.count >= 8 && name.count <= 14 && name.allSatisfy({ $0.isASCII && $0.isNumber }),
+           let v = UInt64(name), v >= 10_000_000 {
+            return v
+        }
+        return nil
+    }
+
+    private static func workshopIDFromPath(_ url: URL) -> UInt64? {
+        let comps = url.standardizedFileURL.pathComponents
+        if comps.count >= 4 {
+            for idx in 0..<(comps.count - 3) {
+                if comps[idx] == "workshop" && comps[idx + 1] == "content"
+                    && comps[idx + 2] == String(StS2Workshop.appID),
+                   let v = UInt64(comps[idx + 3]), v > 0 {
+                    return v
+                }
+            }
+        }
+        for comp in comps.reversed() {
+            if let v = workshopIDFromFolderName(comp) {
+                return v
+            }
+        }
+        return nil
+    }
+
+    private static func workshopIDFromManifest(_ json: [String: Any], folder: URL) -> UInt64? {
+        let candidateKeys = [
+            "workshop_id", "workshopId", "steam_workshop_id", "steamWorkshopId",
+            "published_file_id", "publishedFileId", "steam_id", "workshopID"
+        ]
+        for key in candidateKeys {
+            if let v = parseWorkshopIDValue(json[key]) { return v }
+        }
+        for (k, val) in json {
+            let lower = k.lowercased()
+            if lower == "workshop_id" || lower == "workshopid"
+                || lower == "steam_workshop_id" || lower == "published_file_id" {
+                if let v = parseWorkshopIDValue(val) { return v }
+            }
+        }
+        for sidecar in [".workshop_id", "workshop_id.txt"] {
+            let url = folder.appendingPathComponent(sidecar)
+            if let text = try? String(contentsOf: url, encoding: .utf8),
+               let v = parseWorkshopIDValue(text) {
+                return v
+            }
+        }
+        return nil
+    }
+
     private func scanModsOnDisk() -> [DiscoveredMod] {
         let fm = FileManager.default
         let root = StS2Workshop.modsDir
@@ -751,10 +905,17 @@ final class StS2ModManagerModel: ObservableObject {
         var found: [DiscoveredMod] = []
         var seenIds = Set<String>()
 
-        func walk(_ dir: URL, depth: Int, isWorkshop: Bool) {
+        func walk(_ dir: URL, depth: Int, isWorkshop: Bool, workshopID: UInt64?) {
             guard depth <= 4 else { return }
             let resolved = dir.resolvingSymlinksInPath()
+            let detectedID = workshopID
+                ?? Self.workshopIDFromFolderName(dir.lastPathComponent)
+                ?? Self.workshopIDFromPath(resolved)
+            let detectedWorkshop = isWorkshop || detectedID != nil
             guard let items = try? fm.contentsOfDirectory(at: resolved, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles) else { return }
+
+            let dirHasDll = items.contains { $0.pathExtension.lowercased() == "dll" }
+            let dirHasPck = items.contains { $0.pathExtension.lowercased() == "pck" }
 
             for item in items {
                 let name = item.lastPathComponent
@@ -766,6 +927,10 @@ final class StS2ModManagerModel: ObservableObject {
                    let id = json["id"] as? String, !id.isEmpty {
                     let key = id.lowercased()
                     if seenIds.insert(key).inserted {
+                        let finalWorkshopID = detectedID ?? Self.workshopIDFromManifest(json, folder: resolved)
+                        let finalIsWorkshop = detectedWorkshop || finalWorkshopID != nil
+                        let hasDll = (json["has_dll"] as? Bool) ?? dirHasDll
+                        let hasPck = (json["has_pck"] as? Bool) ?? dirHasPck
                         found.append(DiscoveredMod(
                             id: id,
                             name: (json["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id,
@@ -773,9 +938,10 @@ final class StS2ModManagerModel: ObservableObject {
                             version: json["version"] as? String ?? "",
                             minGameVersion: json["min_game_version"] as? String ?? "",
                             description: json["description"] as? String ?? "",
-                            hasDll: json["has_dll"] as? Bool ?? false,
-                            hasPck: json["has_pck"] as? Bool ?? false,
-                            isWorkshop: isWorkshop,
+                            hasDll: hasDll,
+                            hasPck: hasPck,
+                            isWorkshop: finalIsWorkshop,
+                            workshopID: finalWorkshopID,
                             folderPath: resolved.path
                         ))
                     }
@@ -787,15 +953,18 @@ final class StS2ModManagerModel: ObservableObject {
                 if name == StS2Workshop.cacheFolderName || name == "__MACOSX" || name == ".git" { continue }
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue {
-                    let childWorkshop = isWorkshop || name.hasPrefix(StS2Workshop.workshopLinkPrefix)
-                    walk(item, depth: depth + 1, isWorkshop: childWorkshop)
+                    let childID = detectedID ?? Self.workshopIDFromFolderName(name)
+                    let childWorkshop = detectedWorkshop || name.hasPrefix(StS2Workshop.workshopLinkPrefix) || childID != nil
+                    walk(item, depth: depth + 1, isWorkshop: childWorkshop, workshopID: childID)
                 }
             }
         }
 
-        walk(root, depth: 0, isWorkshop: false)
+        walk(root, depth: 0, isWorkshop: false, workshopID: nil)
         return found.sorted {
-            if $0.isWorkshop != $1.isWorkshop { return $0.isWorkshop && !$1.isWorkshop }
+            if $0.isRecognizedWorkshop != $1.isRecognizedWorkshop {
+                return $0.isRecognizedWorkshop && !$1.isRecognizedWorkshop
+            }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
     }

@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 5;
+    public const int EngineVersion = 6;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -55,7 +55,8 @@ public static class ModCompatRewriter
 
     private static readonly HashSet<string> IgnoredNativeModules = new(StringComparer.OrdinalIgnoreCase)
     {
-        "__Internal", "libcoreclr", "sts2", "c", "libc", "objc", "libobjc", "System",
+        "__Internal", "libcoreclr", "sts2", "c", "libc", "objc", "libobjc", "System", "libSystem",
+        "libdl", "libdl.so.2", "libdl.so.1", "dl",
         "libSystem.Native", "libSystem.IO.Compression.Native", "libSystem.Security.Cryptography.Native.Apple",
         "libmonosgen-2.0", "fmod", "fmodstudio",
     };
@@ -101,6 +102,7 @@ public static class ModCompatRewriter
                         {
                             saved.LoadedPath = cachedDll;
                             saved.FromCache = true;
+                            CompatAssemblyBridge.RegisterAdaptedPath(sourceDllPath, cachedDll);
                             return saved;
                         }
                         if (!saved.WasRewritten)
@@ -160,6 +162,9 @@ public static class ModCompatRewriter
             result.RewriteCount = edits;
             if (edits > 0)
             {
+                // Since this DLL is being emitted into .sts2compat_cache, redirect Assembly.Location /
+                // CodeBase / Module.FullyQualifiedName so multi-version loaders still see their original mod folder.
+                RewriteAssemblyLocationCalls(modModule, fixesModule);
                 try
                 {
                     modModule.Write(tempOut);
@@ -172,6 +177,7 @@ public static class ModCompatRewriter
                     modModule.Write(tempOut);
                 }
                 File.Move(tempOut, cachedDll, overwrite: true);
+                CompatAssemblyBridge.RegisterAdaptedPath(sourceDllPath, cachedDll);
                 result.LoadedPath = cachedDll;
                 result.WasRewritten = true;
             }
@@ -198,6 +204,144 @@ public static class ModCompatRewriter
             result.Warnings.Add($"自动兼容扫描异常（已回退原文件加载）: {ex.Message}");
             result.LoadedPath = sourceDllPath;
             return result;
+        }
+    }
+
+    public static (byte[] Bytes, CompatRewriteResult Result) PrepareAssemblyBytes(
+        string modId,
+        byte[] rawAssemblyBytes,
+        string? gameDllPath = null,
+        string? fixesDllPath = null,
+        string? cacheRootOverride = null)
+    {
+        var result = new CompatRewriteResult();
+        if (rawAssemblyBytes == null || rawAssemblyBytes.Length == 0)
+            return (rawAssemblyBytes ?? Array.Empty<byte>(), result);
+
+        if (!ModControlStore.IsAutoCompatEnabled && cacheRootOverride == null)
+            return (rawAssemblyBytes, result);
+
+        try
+        {
+            string resolvedGamePath = ResolveGameDllPath(gameDllPath);
+            string resolvedFixesPath = ResolveFixesDllPath(fixesDllPath);
+            if (!File.Exists(resolvedGamePath) || !File.Exists(resolvedFixesPath))
+                return (rawAssemblyBytes, result);
+
+            EnsureGameModuleLoaded(resolvedGamePath);
+            string modHash = Convert.ToHexString(SHA256.HashData(rawAssemblyBytes)).Substring(0, 16).ToLowerInvariant();
+            string cacheKey = $"{modHash}_{cachedGameHash}_e{EngineVersion}";
+            string safeMod = SanitizePathSegment(string.IsNullOrWhiteSpace(modId) ? "mem" : modId);
+            string cacheRoot = cacheRootOverride ?? ModControlStore.CompatCacheDir;
+            string cacheDir = Path.Combine(cacheRoot, safeMod, cacheKey);
+            string cachedDll = Path.Combine(cacheDir, $"mem_{modHash}.dll");
+            string cachedMeta = cachedDll + ".compat.json";
+
+            if (File.Exists(cachedMeta))
+            {
+                try
+                {
+                    CompatRewriteResult? saved = JsonSerializer.Deserialize<CompatRewriteResult>(File.ReadAllText(cachedMeta));
+                    if (saved != null)
+                    {
+                        saved.FromCache = true;
+                        if (saved.WasRewritten && File.Exists(cachedDll))
+                            return (File.ReadAllBytes(cachedDll), saved);
+                        if (!saved.WasRewritten)
+                            return (rawAssemblyBytes, saved);
+                    }
+                }
+                catch
+                {
+                    // Rebuild on metadata corruption.
+                }
+            }
+
+            using var resolver = new TolerantAssemblyResolver();
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(resolvedGamePath));
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(resolvedFixesPath));
+            AddSearchDirIfExists(resolver, Path.GetDirectoryName(typeof(object).Assembly.Location));
+            AddSearchDirIfExists(resolver, AppContext.BaseDirectory);
+            AddModSiblingSearchDirs(resolver);
+
+            using var inputMs = new MemoryStream(rawAssemblyBytes, writable: false);
+            using var modModule = ModuleDefinition.ReadModule(inputMs, new ReaderParameters
+            {
+                AssemblyResolver = resolver,
+                InMemory = true,
+                ReadingMode = ReadingMode.Deferred,
+            });
+            using var fixesModule = ModuleDefinition.ReadModule(resolvedFixesPath, new ReaderParameters
+            {
+                AssemblyResolver = resolver,
+                InMemory = true,
+                ReadingMode = ReadingMode.Deferred,
+            });
+
+            ModuleDefinition gameModule;
+            lock (GameModuleSync)
+            {
+                gameModule = cachedGameModule!;
+            }
+
+            int edits = 0;
+            edits += RewritePInvokes(modModule, result);
+            edits += AdaptOldModelInheritance(modModule, gameModule, result);
+            edits += RewriteDriftedCalls(modModule, gameModule, fixesModule, result);
+            edits += RewriteKnownFrameworks(modModule, fixesModule, result);
+            edits += RewriteCrossPlatformIoAndDesktop(modModule, fixesModule, result);
+            AuditMissingGameTypes(modModule, gameModule, result);
+
+            result.RewriteCount = edits;
+            byte[] finalBytes = rawAssemblyBytes;
+            if (edits > 0)
+            {
+                RewriteAssemblyLocationCalls(modModule, fixesModule);
+                using var outMs = new MemoryStream(rawAssemblyBytes.Length + 4096);
+                try
+                {
+                    modModule.Write(outMs);
+                }
+                catch (AssemblyResolutionException)
+                {
+                    resolver.SynthesizeMissingStubsForWrite(modModule);
+                    outMs.SetLength(0);
+                    modModule.Write(outMs);
+                }
+                finalBytes = outMs.ToArray();
+                result.WasRewritten = true;
+
+                try
+                {
+                    Directory.CreateDirectory(cacheDir);
+                    string tmp = cachedDll + ".tmp";
+                    File.WriteAllBytes(tmp, finalBytes);
+                    File.Move(tmp, cachedDll, overwrite: true);
+                    result.LoadedPath = cachedDll;
+                }
+                catch
+                {
+                    // Non-fatal cache write failure; in-memory bytes still succeed.
+                }
+            }
+
+            try
+            {
+                Directory.CreateDirectory(cacheDir);
+                File.WriteAllText(cachedMeta, JsonSerializer.Serialize(result));
+            }
+            catch
+            {
+                // Non-fatal metadata write failure.
+            }
+
+            return (finalBytes, result);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[StS2Mono] AutoCompat stream error on '{modId}': {ex.GetType().Name}: {ex.Message}");
+            result.Warnings.Add($"内存程序集自动兼容扫描异常（已回退原字节加载）: {ex.Message}");
+            return (rawAssemblyBytes, result);
         }
     }
 
@@ -555,6 +699,29 @@ public static class ModCompatRewriter
                         }
                     }
 
+                    // Curated rule 3: CardModel.DowngradeInternal() -> DowngradeInternal(1)
+                    // (Avoids injecting a colliding overload into sts2.dll while preserving default levels=1 semantics.)
+                    if (callRef.DeclaringType.FullName == "MegaCrit.Sts2.Core.Models.CardModel"
+                        && callRef.Name == "DowngradeInternal"
+                        && callRef.Parameters.Count == 0)
+                    {
+                        MethodDefinition? newDowngrade = targetType.Methods.FirstOrDefault(m =>
+                            m.Name == "DowngradeInternal" && m.Parameters.Count == 1
+                            && m.Parameters[0].ParameterType.FullName == "System.Int32");
+                        if (newDowngrade != null)
+                        {
+                            if (!simplified) { method.Body.SimplifyMacros(); simplified = true; }
+                            ILProcessor il = method.Body.GetILProcessor();
+                            InsertBeforePreservingBranches(method.Body, ins, il.Create(OpCodes.Ldc_I4_1));
+                            ins.Operand = mod.ImportReference(newDowngrade);
+                            i += 1;
+                            edits++;
+                            if (logged.Add("CardModel.DowngradeInternal"))
+                                report.Actions.Add("已自动适配旧版接口 CardModel.DowngradeInternal(0->1)");
+                            continue;
+                        }
+                    }
+
                     // Generic Universal Matcher (supports trailing defaults, middle-inserted defaults/nullables,
                     // dropped trailing params, return value pop/default, and generic methods!).
                     CallAdaptation? plan = FindBestCallAdaptation(targetType, callRef, ins.OpCode.Code == Code.Newobj);
@@ -899,12 +1066,13 @@ public static class ModCompatRewriter
     }
 
     // -------------------------------------------------------------------------
-    // Pass 5: Cross-Platform IO & Desktop API Rewrite
+    // Pass 5: Cross-Platform IO, Dynamic Loader Bridge & Desktop API Rewrite
     // -------------------------------------------------------------------------
     private static int RewriteCrossPlatformIoAndDesktop(ModuleDefinition mod, ModuleDefinition fixes, CompatRewriteResult report)
     {
         int ioEdits = 0;
         int processEdits = 0;
+        int loaderEdits = 0;
         var cache = new Dictionary<string, MethodReference>(StringComparer.Ordinal);
 
         MethodReference? GetCompat(string typeName, string methodName, string[] paramTypes)
@@ -934,18 +1102,20 @@ public static class ModCompatRewriter
 
                 foreach (Instruction ins in method.Body.Instructions)
                 {
-                    if (ins.OpCode.Code != Code.Call || ins.Operand is not MethodReference mr)
+                    if (ins.OpCode.Code is not (Code.Call or Code.Callvirt) || ins.Operand is not MethodReference mr)
                         continue;
 
                     string decl = mr.DeclaringType.FullName;
-                    if (decl == "System.IO.File")
+                    if (ins.OpCode.Code == Code.Call && decl == "System.IO.File")
                     {
                         string? mapped = mr.Name switch
                         {
                             "Exists" => "FileExists",
                             "ReadAllText" => "ReadAllText",
+                            "ReadAllLines" => "ReadAllLines",
                             "ReadAllBytes" => "ReadAllBytes",
                             "OpenRead" => "OpenRead",
+                            "OpenText" => "OpenText",
                             "WriteAllText" => "WriteAllText",
                             "WriteAllBytes" => "WriteAllBytes",
                             _ => null,
@@ -961,13 +1131,15 @@ public static class ModCompatRewriter
                             }
                         }
                     }
-                    else if (decl == "System.IO.Directory")
+                    else if (ins.OpCode.Code == Code.Call && decl == "System.IO.Directory")
                     {
                         string? mapped = mr.Name switch
                         {
                             "Exists" => "DirectoryExists",
                             "GetFiles" => "GetFiles",
                             "GetDirectories" => "GetDirectories",
+                            "EnumerateFiles" => "EnumerateFiles",
+                            "EnumerateDirectories" => "EnumerateDirectories",
                             _ => null,
                         };
                         if (mapped != null)
@@ -981,7 +1153,7 @@ public static class ModCompatRewriter
                             }
                         }
                     }
-                    else if (decl == "System.Diagnostics.Process" && mr.Name == "Start")
+                    else if (ins.OpCode.Code == Code.Call && decl == "System.Diagnostics.Process" && mr.Name == "Start")
                     {
                         string[] pTypes = mr.Parameters.Select(p => p.ParameterType.FullName).ToArray();
                         MethodReference? replacement = GetCompat("StS2Mono.GameFixes.CompatDesktopShims", "ProcessStart", pTypes);
@@ -991,16 +1163,118 @@ public static class ModCompatRewriter
                             processEdits++;
                         }
                     }
+                    else if (decl == "System.Runtime.Loader.AssemblyLoadContext")
+                    {
+                        string? mapped = mr.Name switch
+                        {
+                            "LoadFromAssemblyPath" => "LoadFromAssemblyPath",
+                            "LoadFromStream" => "LoadFromStream",
+                            _ => null,
+                        };
+                        if (mapped != null)
+                        {
+                            string[] pTypes = new[] { "System.Runtime.Loader.AssemblyLoadContext" }
+                                .Concat(mr.Parameters.Select(p => p.ParameterType.FullName))
+                                .ToArray();
+                            MethodReference? replacement = GetCompat("StS2Mono.GameFixes.CompatAssemblyBridge", mapped, pTypes);
+                            if (replacement != null)
+                            {
+                                ins.OpCode = OpCodes.Call;
+                                ins.Operand = replacement;
+                                loaderEdits++;
+                            }
+                        }
+                    }
+                    else if (ins.OpCode.Code == Code.Call && decl == "System.Reflection.Assembly")
+                    {
+                        string? mapped = mr.Name switch
+                        {
+                            "LoadFrom" => "LoadFrom",
+                            "LoadFile" => "LoadFile",
+                            "Load" => "LoadBytes",
+                            _ => null,
+                        };
+                        if (mapped != null)
+                        {
+                            string[] pTypes = mr.Parameters.Select(p => p.ParameterType.FullName).ToArray();
+                            MethodReference? replacement = GetCompat("StS2Mono.GameFixes.CompatAssemblyBridge", mapped, pTypes);
+                            if (replacement != null)
+                            {
+                                ins.Operand = replacement;
+                                loaderEdits++;
+                            }
+                        }
+                    }
                 }
             }
         }
 
         if (ioEdits > 0)
             report.Actions.Add($"已将 {ioEdits} 处文件/目录 IO 重写为 iOS 大小写与沙盒兼容路径");
+        if (loaderEdits > 0)
+            report.Actions.Add($"已接管 {loaderEdits} 处多版本模组动态程序集加载（自动保留原始路径并适配子 DLL）");
         if (processEdits > 0)
             report.Actions.Add($"已将 {processEdits} 处桌面 Process.Start 调用重定向为 iOS 安全实现");
 
-        return ioEdits + processEdits;
+        return ioEdits + processEdits + loaderEdits;
+    }
+
+    /// <summary>
+    /// Redirects Assembly.Location / CodeBase / Module.FullyQualifiedName inside rewritten DLLs
+    /// back to the original mod path so multi-version loaders locate variants.manifest &amp; lib/ cleanly.
+    /// </summary>
+    private static int RewriteAssemblyLocationCalls(ModuleDefinition mod, ModuleDefinition fixes)
+    {
+        TypeDefinition? bridgeType = fixes.GetType("StS2Mono.GameFixes.CompatAssemblyBridge");
+        if (bridgeType == null)
+            return 0;
+
+        MethodReference? getLoc = null;
+        MethodReference? getCodeBase = null;
+        MethodReference? getModPath = null;
+        int count = 0;
+
+        foreach (TypeDefinition type in AllTypes(mod.Types))
+        {
+            foreach (MethodDefinition method in type.Methods)
+            {
+                if (!method.HasBody)
+                    continue;
+
+                foreach (Instruction ins in method.Body.Instructions)
+                {
+                    if (ins.OpCode.Code is not (Code.Call or Code.Callvirt) || ins.Operand is not MethodReference mr)
+                        continue;
+
+                    if (mr.Parameters.Count != 0)
+                        continue;
+
+                    string decl = mr.DeclaringType.FullName;
+                    if (decl == "System.Reflection.Assembly" && mr.Name == "get_Location")
+                    {
+                        getLoc ??= mod.ImportReference(bridgeType.Methods.First(m => m.Name == "GetLocation"));
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = getLoc;
+                        count++;
+                    }
+                    else if (decl == "System.Reflection.Assembly" && mr.Name == "get_CodeBase")
+                    {
+                        getCodeBase ??= mod.ImportReference(bridgeType.Methods.First(m => m.Name == "GetCodeBase"));
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = getCodeBase;
+                        count++;
+                    }
+                    else if (decl == "System.Reflection.Module" && mr.Name == "get_FullyQualifiedName")
+                    {
+                        getModPath ??= mod.ImportReference(bridgeType.Methods.First(m => m.Name == "GetModuleFullyQualifiedName"));
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = getModPath;
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     // -------------------------------------------------------------------------

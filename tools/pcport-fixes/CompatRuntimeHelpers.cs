@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.ValueProps;
@@ -7,8 +10,240 @@ using MegaCrit.Sts2.Core.ValueProps;
 namespace StS2Mono.GameFixes;
 
 /// <summary>
+/// Preserves original mod file locations for assemblies rewritten into Documents/mods/.sts2compat_cache/
+/// and routes dynamic multi-version loader calls (RitsuLib, MpLib, LustTravel2, Aemeath, Denia, etc.)
+/// through ModCompatRewriter automatically.
+/// </summary>
+public static class CompatAssemblyBridge
+{
+    private static readonly ConcurrentDictionary<string, string> CachedDllToOriginal = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, string> CachedDirToOriginalDir = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConditionalWeakTable<Assembly, string> AssemblyToOriginalPath = new();
+
+    public static void RegisterAdaptedPath(string originalDllPath, string cachedDllPath)
+    {
+        if (string.IsNullOrWhiteSpace(originalDllPath) || string.IsNullOrWhiteSpace(cachedDllPath))
+            return;
+
+        string normOrig = NormalizeSeparators(originalDllPath);
+        string normCached = NormalizeSeparators(cachedDllPath);
+        if (string.Equals(normOrig, normCached, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        CachedDllToOriginal[normCached] = normOrig;
+
+        string? origDir = Path.GetDirectoryName(normOrig);
+        string? cachedDir = Path.GetDirectoryName(normCached);
+        if (!string.IsNullOrWhiteSpace(origDir) && !string.IsNullOrWhiteSpace(cachedDir))
+        {
+            CachedDirToOriginalDir[TrimTrailingSlash(NormalizeSeparators(cachedDir))] =
+                TrimTrailingSlash(NormalizeSeparators(origDir));
+        }
+    }
+
+    public static void RegisterLoadedAssembly(Assembly? assembly, string originalDllPath)
+    {
+        if (assembly == null || string.IsNullOrWhiteSpace(originalDllPath))
+            return;
+
+        string normOrig = NormalizeSeparators(originalDllPath);
+        AssemblyToOriginalPath.Remove(assembly);
+        AssemblyToOriginalPath.Add(assembly, normOrig);
+
+        if (!string.IsNullOrEmpty(assembly.Location))
+            RegisterAdaptedPath(normOrig, assembly.Location);
+    }
+
+    public static string GetLocation(Assembly? assembly)
+    {
+        if (assembly == null)
+            return "";
+        if (AssemblyToOriginalPath.TryGetValue(assembly, out string? mapped) && !string.IsNullOrEmpty(mapped))
+            return mapped;
+
+        string loc = assembly.Location;
+        if (string.IsNullOrEmpty(loc))
+            return loc;
+
+        string norm = NormalizeSeparators(loc);
+        if (CachedDllToOriginal.TryGetValue(norm, out string? orig))
+            return orig;
+
+        return loc;
+    }
+
+    public static string? GetCodeBase(Assembly? assembly)
+    {
+        string loc = GetLocation(assembly);
+        if (!string.IsNullOrEmpty(loc))
+        {
+            try
+            {
+                return new Uri(loc).AbsoluteUri;
+            }
+            catch
+            {
+                // Fall back to runtime CodeBase.
+            }
+        }
+#pragma warning disable SYSLIB0012
+        return assembly?.CodeBase;
+#pragma warning restore SYSLIB0012
+    }
+
+    public static string GetModuleFullyQualifiedName(Module? module)
+    {
+        if (module == null)
+            return "";
+        string loc = GetLocation(module.Assembly);
+        if (!string.IsNullOrEmpty(loc))
+            return loc;
+        return module.FullyQualifiedName;
+    }
+
+    public static string? GetOriginalDirectory(Assembly? assembly)
+    {
+        string loc = GetLocation(assembly);
+        return string.IsNullOrEmpty(loc) ? null : Path.GetDirectoryName(loc);
+    }
+
+    /// <summary>
+    /// If a mod (directly or via reflection on Assembly.Location) constructs a path inside
+    /// .sts2compat_cache/&lt;mod&gt;/&lt;hash&gt;/..., transparently remaps it to the original mod folder
+    /// so sibling manifests (ritsulib-variants.manifest, variants.manifest, lib/, variants/) resolve cleanly.
+    /// </summary>
+    public static string? TryRemapCachePath(string normalizedPath)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedPath) || CachedDirToOriginalDir.IsEmpty)
+            return null;
+        if (!normalizedPath.Contains(ModControlStore.CacheFolderName, StringComparison.OrdinalIgnoreCase))
+            return null;
+        if (normalizedPath.EndsWith(".compat.json", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        string trimmed = TrimTrailingSlash(normalizedPath);
+        foreach (KeyValuePair<string, string> pair in CachedDirToOriginalDir)
+        {
+            string cachePrefix = pair.Key;
+            if (string.Equals(trimmed, cachePrefix, StringComparison.OrdinalIgnoreCase))
+                return pair.Value;
+
+            if (normalizedPath.StartsWith(cachePrefix + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                // Do not remap the cached rewritten DLL itself when our own loader opens it.
+                if (CachedDllToOriginal.ContainsKey(normalizedPath))
+                    return null;
+
+                string relative = normalizedPath[(cachePrefix.Length + 1)..];
+                return pair.Value + "/" + relative;
+            }
+        }
+        return null;
+    }
+
+    public static Assembly LoadFromAssemblyPath(AssemblyLoadContext context, string assemblyPath)
+    {
+        string realPath = CompatFileIo.NormalizeReadPath(assemblyPath);
+        string modId = ModCompatibility.GetActiveModIdOrFallback(Path.GetFileNameWithoutExtension(realPath));
+        CompatRewriteResult rewrite = ModCompatRewriter.PrepareAssembly(modId, realPath);
+        ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
+        if (rewrite.WasRewritten)
+        {
+            RegisterAdaptedPath(realPath, rewrite.LoadedPath);
+            Console.WriteLine($"[StS2Mono] AutoCompat adapted dynamic variant DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache}): {Path.GetFileName(realPath)}");
+        }
+        Assembly loaded = context.LoadFromAssemblyPath(rewrite.LoadedPath);
+        RegisterLoadedAssembly(loaded, realPath);
+        return loaded;
+    }
+
+    public static Assembly LoadFrom(string assemblyFile)
+    {
+        string realPath = CompatFileIo.NormalizeReadPath(assemblyFile);
+        string modId = ModCompatibility.GetActiveModIdOrFallback(Path.GetFileNameWithoutExtension(realPath));
+        CompatRewriteResult rewrite = ModCompatRewriter.PrepareAssembly(modId, realPath);
+        ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
+        if (rewrite.WasRewritten)
+        {
+            RegisterAdaptedPath(realPath, rewrite.LoadedPath);
+            Console.WriteLine($"[StS2Mono] AutoCompat adapted dynamic LoadFrom DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache}): {Path.GetFileName(realPath)}");
+        }
+        Assembly loaded = Assembly.LoadFrom(rewrite.LoadedPath);
+        RegisterLoadedAssembly(loaded, realPath);
+        return loaded;
+    }
+
+    public static Assembly LoadFile(string path)
+    {
+        string realPath = CompatFileIo.NormalizeReadPath(path);
+        string modId = ModCompatibility.GetActiveModIdOrFallback(Path.GetFileNameWithoutExtension(realPath));
+        CompatRewriteResult rewrite = ModCompatRewriter.PrepareAssembly(modId, realPath);
+        ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
+        if (rewrite.WasRewritten)
+        {
+            RegisterAdaptedPath(realPath, rewrite.LoadedPath);
+            Console.WriteLine($"[StS2Mono] AutoCompat adapted dynamic LoadFile DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache}): {Path.GetFileName(realPath)}");
+        }
+        Assembly loaded = Assembly.LoadFile(rewrite.LoadedPath);
+        RegisterLoadedAssembly(loaded, realPath);
+        return loaded;
+    }
+
+    public static Assembly LoadFromStream(AssemblyLoadContext context, Stream assembly) =>
+        LoadFromStream(context, assembly, null);
+
+    public static Assembly LoadFromStream(AssemblyLoadContext context, Stream assembly, Stream? assemblySymbols)
+    {
+        byte[] raw = ReadStreamToBytes(assembly);
+        string modId = ModCompatibility.GetActiveModIdOrFallback("stream-mod");
+        (byte[] finalBytes, CompatRewriteResult rewrite) = ModCompatRewriter.PrepareAssemblyBytes(modId, raw);
+        ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
+        if (rewrite.WasRewritten)
+        {
+            Console.WriteLine($"[StS2Mono] AutoCompat adapted streamed DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache})");
+            using var ms = new MemoryStream(finalBytes, writable: false);
+            return context.LoadFromStream(ms);
+        }
+
+        using var origMs = new MemoryStream(raw, writable: false);
+        return assemblySymbols != null
+            ? context.LoadFromStream(origMs, assemblySymbols)
+            : context.LoadFromStream(origMs);
+    }
+
+    public static Assembly LoadBytes(byte[] rawAssembly) => LoadBytes(rawAssembly, null);
+
+    public static Assembly LoadBytes(byte[] rawAssembly, byte[]? rawSymbolStore)
+    {
+        string modId = ModCompatibility.GetActiveModIdOrFallback("mem-mod");
+        (byte[] finalBytes, CompatRewriteResult rewrite) = ModCompatRewriter.PrepareAssemblyBytes(modId, rawAssembly);
+        ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
+        if (rewrite.WasRewritten)
+        {
+            Console.WriteLine($"[StS2Mono] AutoCompat adapted in-memory DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache})");
+            return Assembly.Load(finalBytes);
+        }
+        return rawSymbolStore != null ? Assembly.Load(rawAssembly, rawSymbolStore) : Assembly.Load(rawAssembly);
+    }
+
+    private static byte[] ReadStreamToBytes(Stream stream)
+    {
+        if (stream is MemoryStream ms && ms.Position == 0)
+            return ms.ToArray();
+        using var copy = new MemoryStream();
+        stream.CopyTo(copy);
+        return copy.ToArray();
+    }
+
+    private static string NormalizeSeparators(string path) => path.Replace('\\', '/');
+
+    private static string TrimTrailingSlash(string path) =>
+        path.Length > 1 ? path.TrimEnd('/') : path;
+}
+
+/// <summary>
 /// Cross-platform IO helpers targeted by ModCompatRewriter so mods compiled for Windows
-/// tolerate backslashes, case-sensitive APFS lookups, and read-only iOS app bundle paths.
+/// tolerate backslashes, case-sensitive APFS lookups, cache-directory remapping, and read-only iOS app bundle paths.
 /// </summary>
 public static class CompatFileIo
 {
@@ -18,6 +253,10 @@ public static class CompatFileIo
             return path;
 
         string normalized = path.Replace('\\', '/');
+        string? remapped = CompatAssemblyBridge.TryRemapCachePath(normalized);
+        if (remapped != null)
+            normalized = remapped;
+
         if (File.Exists(normalized) || Directory.Exists(normalized))
             return normalized;
 
@@ -37,6 +276,10 @@ public static class CompatFileIo
             return path;
 
         string normalized = path.Replace('\\', '/');
+        string? remapped = CompatAssemblyBridge.TryRemapCachePath(normalized);
+        if (remapped != null)
+            normalized = remapped;
+
         if (OperatingSystem.IsIOS() && normalized.Contains(".app/", StringComparison.OrdinalIgnoreCase))
         {
             string fileName = Path.GetFileName(normalized);
@@ -67,8 +310,11 @@ public static class CompatFileIo
 
     public static string ReadAllText(string path) => File.ReadAllText(NormalizeReadPath(path));
     public static string ReadAllText(string path, System.Text.Encoding encoding) => File.ReadAllText(NormalizeReadPath(path), encoding);
+    public static string[] ReadAllLines(string path) => File.ReadAllLines(NormalizeReadPath(path));
+    public static string[] ReadAllLines(string path, System.Text.Encoding encoding) => File.ReadAllLines(NormalizeReadPath(path), encoding);
     public static byte[] ReadAllBytes(string path) => File.ReadAllBytes(NormalizeReadPath(path));
     public static FileStream OpenRead(string path) => File.OpenRead(NormalizeReadPath(path));
+    public static StreamReader OpenText(string path) => File.OpenText(NormalizeReadPath(path));
 
     public static void WriteAllText(string path, string? contents)
     {
@@ -105,6 +351,18 @@ public static class CompatFileIo
 
     public static string[] GetDirectories(string path) => Directory.GetDirectories(NormalizeReadPath(path));
     public static string[] GetDirectories(string path, string searchPattern) => Directory.GetDirectories(NormalizeReadPath(path), searchPattern);
+    public static string[] GetDirectories(string path, string searchPattern, SearchOption searchOption) =>
+        Directory.GetDirectories(NormalizeReadPath(path), searchPattern, searchOption);
+
+    public static IEnumerable<string> EnumerateFiles(string path) => Directory.EnumerateFiles(NormalizeReadPath(path));
+    public static IEnumerable<string> EnumerateFiles(string path, string searchPattern) => Directory.EnumerateFiles(NormalizeReadPath(path), searchPattern);
+    public static IEnumerable<string> EnumerateFiles(string path, string searchPattern, SearchOption searchOption) =>
+        Directory.EnumerateFiles(NormalizeReadPath(path), searchPattern, searchOption);
+
+    public static IEnumerable<string> EnumerateDirectories(string path) => Directory.EnumerateDirectories(NormalizeReadPath(path));
+    public static IEnumerable<string> EnumerateDirectories(string path, string searchPattern) => Directory.EnumerateDirectories(NormalizeReadPath(path), searchPattern);
+    public static IEnumerable<string> EnumerateDirectories(string path, string searchPattern, SearchOption searchOption) =>
+        Directory.EnumerateDirectories(NormalizeReadPath(path), searchPattern, searchOption);
 
     private static void EnsureParentDirectory(string filePath)
     {

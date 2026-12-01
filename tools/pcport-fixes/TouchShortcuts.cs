@@ -16,14 +16,21 @@ public partial class TouchShortcuts : CanvasLayer
         ("hk_esc", "Esc", Key.Escape),
         ("hk_rmb", "右键", Key.None),
     ];
+    private static readonly string[] SilentAvatarPaths =
+    [
+        "res://images/ui/top_panel/character_icon_silent.png",
+        "res://images/packed/character_select/char_select_silent.png",
+        "res://images/atlases/ui_atlas.sprites/map/icons/map_marker_silent.tres",
+    ];
+    private const string SilentEnergyIconPath = "res://images/packed/sprite_fonts/silent_energy_icon.png";
     private static readonly (string Id, string Text)[] MenuItems =
     [
         ("select", "切换按键"), ("default", "恢复默认"),
         ("sizeDown", "缩小"), ("sizeUp", "放大"),
         ("alphaDown", "提高透明度"), ("alphaUp", "降低透明度"),
-        ("auto", ""), ("warm", ""),
-        ("hotkeys", ""), ("workshop", "工坊与模组"),
-        ("close", "完成"),
+        ("hideKeys", ""), ("auto", ""),
+        ("warm", ""), ("hotkeys", ""),
+        ("workshop", "工坊与模组"), ("close", "完成"),
     ];
 
     private sealed class Layout(Vector2 position)
@@ -38,11 +45,16 @@ public partial class TouchShortcuts : CanvasLayer
     private readonly HashSet<int> captured = new();
     private Panel panel = null!;
     private Label title = null!;
+    private TextureRect? gearAvatar;
+    private TextureRect? panelAvatar;
+    private Texture2D? silentAvatarTexture;
+    private Texture2D? silentEnergyTexture;
     private Rect2 area;
     private Vector2 lastViewportSize;
     private Vector2 dragOffset;
     private bool editing;
     private bool autoHide = true;
+    private bool shortcutsHidden;
     private bool showModHotkeys;
     private bool usingController;
     private bool suppressMouse;
@@ -56,18 +68,57 @@ public partial class TouchShortcuts : CanvasLayer
         Layer = 100;
         Defaults();
         LoadSettings();
-        AddButton("confirm", "确认");
-        AddButton("cancel", "取消");
-        AddButton("gear", "⚙");
+        LoadThemeTextures();
+
+        AddStyledButton("confirm", "✓ 确认", bg: "123225f0", border: "56d38acc", fontColor: "e9fff2", radius: 16, shadow: 6, icon: silentEnergyTexture);
+        AddStyledButton("cancel", "✕ 取消", bg: "33161cf0", border: "d86c74cc", fontColor: "ffecee", radius: 16, shadow: 6);
+        AddStyledButton("gear", silentAvatarTexture == null ? "⚙" : "", bg: "10211cf2", border: "c8a964e0", fontColor: "f3e5c0", radius: 999, shadow: 8);
+        if (silentAvatarTexture != null)
+        {
+            gearAvatar = new TextureRect
+            {
+                Texture = silentAvatarTexture,
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+                MouseFilter = Control.MouseFilterEnum.Ignore,
+            };
+            buttons["gear"].AddChild(gearAvatar);
+        }
+        AddStyledButton("toggleHide", "隐藏", bg: "14201de6", border: "7aa88fcc", fontColor: "d8efe2", radius: 14, shadow: 4);
+
         foreach ((string id, string label, _) in ModHotkeys)
-            AddButton(id, label);
+            AddStyledButton(id, label, bg: "152320e6", border: "65917ccc", fontColor: "def5e8", radius: 12, shadow: 4);
+
         panel = new Panel { MouseFilter = Control.MouseFilterEnum.Ignore };
-        panel.AddThemeStyleboxOverride("panel", Box("152230f5"));
+        panel.AddThemeStyleboxOverride("panel", StyledBox("0d1815f5", "c8a964cc", radius: 18, borderWidth: 2, shadow: 12));
         AddChild(panel);
-        title = new Label { MouseFilter = Control.MouseFilterEnum.Ignore, HorizontalAlignment = HorizontalAlignment.Center };
+        if (silentAvatarTexture != null)
+        {
+            panelAvatar = new TextureRect
+            {
+                Texture = silentAvatarTexture,
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+                MouseFilter = Control.MouseFilterEnum.Ignore,
+            };
+            AddChild(panelAvatar);
+        }
+        title = new Label { MouseFilter = Control.MouseFilterEnum.Ignore, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        title.AddThemeColorOverride("font_color", new Color("f3e5c0"));
         AddChild(title);
         foreach ((string id, string text) in MenuItems)
-            AddButton(id, text);
+        {
+            bool isWorkshop = id == "workshop";
+            bool isClose = id == "close";
+            AddStyledButton(
+                id,
+                text,
+                bg: isWorkshop ? "1e4a36f2" : (isClose ? "2c3b34f0" : "182a24ed"),
+                border: isWorkshop ? "6de0a3dd" : (isClose ? "c8a964cc" : "5a8872bb"),
+                fontColor: isWorkshop ? "e9fff2" : "e5f2ea",
+                radius: 12,
+                shadow: 3);
+        }
         Reveal();
         Relayout();
         if (GetViewport() is Window window)
@@ -80,18 +131,75 @@ public partial class TouchShortcuts : CanvasLayer
             window.FocusExited -= ResetPointers;
     }
 
-    private static StyleBoxFlat Box(string color)
+    private void LoadThemeTextures()
     {
-        var box = new StyleBoxFlat { BgColor = new Color(color), BorderColor = new Color("547992") };
-        box.SetCornerRadiusAll(10);
-        box.SetBorderWidthAll(2);
+        foreach (string path in SilentAvatarPaths)
+        {
+            try
+            {
+                if (ResourceLoader.Exists(path) && ResourceLoader.Load<Texture2D>(path) is { } tex)
+                {
+                    silentAvatarTexture = tex;
+                    break;
+                }
+            }
+            catch
+            {
+                // Ignore missing texture in standalone headless tests.
+            }
+        }
+        try
+        {
+            if (ResourceLoader.Exists(SilentEnergyIconPath))
+                silentEnergyTexture = ResourceLoader.Load<Texture2D>(SilentEnergyIconPath);
+        }
+        catch
+        {
+            // Optional accent icon.
+        }
+    }
+
+    private static StyleBoxFlat StyledBox(string bgColor, string borderColor, int radius = 12, int borderWidth = 2, int shadow = 4)
+    {
+        var box = new StyleBoxFlat
+        {
+            BgColor = new Color(bgColor),
+            BorderColor = new Color(borderColor),
+            ShadowColor = new Color("00000088"),
+            ShadowSize = shadow,
+            ShadowOffset = new Vector2(0, 2),
+        };
+        box.SetCornerRadiusAll(radius);
+        box.SetBorderWidthAll(borderWidth);
         return box;
     }
 
-    private void AddButton(string id, string text)
+    private void AddStyledButton(
+        string id,
+        string text,
+        string bg,
+        string border,
+        string fontColor,
+        int radius = 12,
+        int shadow = 4,
+        Texture2D? icon = null)
     {
-        var button = new Button { Text = text, MouseFilter = Control.MouseFilterEnum.Ignore, FocusMode = Control.FocusModeEnum.None };
-        button.AddThemeStyleboxOverride("normal", Box(id == "workshop" ? "2b4d3ced" : "284154ed"));
+        var button = new Button
+        {
+            Text = text,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            FocusMode = Control.FocusModeEnum.None,
+            ClipText = false,
+        };
+        if (icon != null)
+        {
+            button.Icon = icon;
+            button.ExpandIcon = true;
+        }
+        button.AddThemeStyleboxOverride("normal", StyledBox(bg, border, radius, 2, shadow));
+        button.AddThemeColorOverride("font_color", new Color(fontColor));
+        button.AddThemeColorOverride("font_outline_color", new Color("060d0acc"));
+        button.AddThemeConstantOverride("outline_size", 2);
         buttons.Add(id, button);
         AddChild(button);
     }
@@ -101,6 +209,7 @@ public partial class TouchShortcuts : CanvasLayer
         keys["confirm"] = new Layout(new Vector2(0.94f, 0.64f));
         keys["cancel"] = new Layout(new Vector2(0.94f, 0.49f));
         autoHide = true;
+        shortcutsHidden = false;
         showModHotkeys = false;
     }
 
@@ -118,6 +227,7 @@ public partial class TouchShortcuts : CanvasLayer
             key.Alpha = ReadRange(file, id, "alpha", 0.8f, 0.3f, 1f);
         }
         autoHide = file.GetValue("options", "auto_hide", true).AsBool();
+        shortcutsHidden = file.GetValue("options", "shortcuts_hidden", false).AsBool();
         showModHotkeys = file.GetValue("options", "mod_hotkeys", false).AsBool();
         CombatAssetWarmup.Enabled = file.GetValue("options", "combat_warmup", true).AsBool();
     }
@@ -138,6 +248,7 @@ public partial class TouchShortcuts : CanvasLayer
             file.SetValue(id, "alpha", key.Alpha);
         }
         file.SetValue("options", "auto_hide", autoHide);
+        file.SetValue("options", "shortcuts_hidden", shortcutsHidden);
         file.SetValue("options", "mod_hotkeys", showModHotkeys);
         file.SetValue("options", "combat_warmup", CombatAssetWarmup.Enabled);
         if (file.Save(SettingsPath) != Error.Ok)
@@ -163,8 +274,11 @@ public partial class TouchShortcuts : CanvasLayer
         UpdateGearVisibility();
     }
 
-    private void UpdateGearVisibility() =>
-        buttons["gear"].Visible = !usingController && !editing && (!autoHide || Time.GetTicksMsec() < gearDeadline);
+    private void UpdateGearVisibility()
+    {
+        bool gearShown = !usingController && !editing && (!autoHide || Time.GetTicksMsec() < gearDeadline);
+        buttons["gear"].Visible = gearShown;
+    }
 
     private void Relayout()
     {
@@ -183,13 +297,31 @@ public partial class TouchShortcuts : CanvasLayer
         foreach ((string id, Layout key) in keys)
         {
             Button button = buttons[id];
-            Place(button, area.Position + area.Size * key.Position, new Vector2(1.5f, 1f) * unit * key.Size, unit * 0.37f);
-            button.Visible = !usingController;
-            Color tint = editing && id == selected ? new Color("addaff") : Colors.White;
-            button.Modulate = new Color(tint, editing ? Mathf.Max(0.7f, key.Alpha) : key.Alpha);
+            Place(button, area.Position + area.Size * key.Position, new Vector2(1.75f, 1.05f) * unit * key.Size, unit * 0.34f);
+            button.Visible = !usingController && (editing || !shortcutsHidden);
+            Color tint = editing && id == selected ? new Color("aefad0") : Colors.White;
+            button.Modulate = new Color(tint, editing ? Mathf.Max(0.75f, key.Alpha) : key.Alpha);
         }
-        Place(buttons["gear"], area.Position + area.Size * new Vector2(0.94f, 0.33f), Vector2.One * unit, unit * 0.5f);
+
+        // Stylized Silent Avatar Medallion button (opens settings & Steam Workshop)
+        Button gearBtn = buttons["gear"];
+        Place(gearBtn, area.Position + area.Size * new Vector2(0.94f, 0.34f), Vector2.One * (unit * 1.15f), unit * 0.48f);
+        if (gearAvatar != null)
+        {
+            float pad = Mathf.Max(4f, gearBtn.Size.X * 0.10f);
+            gearAvatar.Position = new Vector2(pad, pad);
+            gearAvatar.Size = gearBtn.Size - new Vector2(pad * 2f, pad * 2f);
+        }
         UpdateGearVisibility();
+
+        // Dedicated Hide / Show floating pill above the Silent Avatar medallion
+        Button hideBtn = buttons["toggleHide"];
+        hideBtn.Text = shortcutsHidden ? "◀ 展开" : "隐藏";
+        Vector2 hideSize = shortcutsHidden ? new Vector2(unit * 1.45f, unit * 0.72f) : new Vector2(unit * 1.15f, unit * 0.68f);
+        Vector2 hideAnchor = shortcutsHidden ? new Vector2(0.955f, 0.21f) : new Vector2(0.94f, 0.21f);
+        Place(hideBtn, area.Position + area.Size * hideAnchor, hideSize, unit * 0.25f);
+        hideBtn.Visible = !usingController && !editing;
+        hideBtn.Modulate = new Color(Colors.White, shortcutsHidden ? 0.48f : 0.80f);
 
         // Optional PC-mod virtual hotkey bar along bottom-left safe area (adaptive for iPhone & iPad).
         float hkWidth = unit * 1.18f;
@@ -202,22 +334,33 @@ public partial class TouchShortcuts : CanvasLayer
                 area.Position.X + unit * 0.3f + hkWidth / 2f + i * (hkWidth + hkGap),
                 area.End.Y - unit * 0.28f - hkHeight / 2f);
             Place(hk, center, new Vector2(hkWidth, hkHeight), unit * 0.27f);
-            hk.Visible = !usingController && !editing && showModHotkeys;
+            hk.Visible = !usingController && !editing && !shortcutsHidden && showModHotkeys;
             hk.Modulate = new Color(Colors.White, 0.78f);
         }
 
         int rows = (MenuItems.Length + 1) / 2;
-        float panelHeight = Mathf.Min(unit * (0.95f + rows * 0.88f), area.Size.Y * 0.92f);
-        float rowHeight = (panelHeight - unit * 0.90f) / rows;
-        panel.Size = new Vector2(Mathf.Min(unit * 6.2f, area.Size.X * 0.58f), panelHeight);
+        float panelHeight = Mathf.Min(unit * (1.05f + rows * 0.86f), area.Size.Y * 0.92f);
+        float rowHeight = (panelHeight - unit * 0.98f) / rows;
+        panel.Size = new Vector2(Mathf.Min(unit * 6.4f, area.Size.X * 0.58f), panelHeight);
         panel.Position = area.Position + new Vector2(unit * 0.36f, (area.Size.Y - panel.Size.Y) / 2);
         panel.Visible = editing;
-        title.Position = panel.Position + new Vector2(0, unit * 0.10f);
-        title.Size = new Vector2(panel.Size.X, unit * 0.58f);
+
+        float avatarSize = unit * 0.64f;
+        if (panelAvatar != null)
+        {
+            panelAvatar.Position = panel.Position + new Vector2(unit * 0.22f, unit * 0.14f);
+            panelAvatar.Size = new Vector2(avatarSize, avatarSize);
+            panelAvatar.Visible = editing;
+        }
+        float titleLeft = panelAvatar != null ? avatarSize + unit * 0.32f : unit * 0.16f;
+        title.Position = panel.Position + new Vector2(titleLeft, unit * 0.12f);
+        title.Size = new Vector2(panel.Size.X - titleLeft - unit * 0.16f, unit * 0.64f);
         title.Text = $"拖动按键 · 正在编辑{buttons[selected].Text}";
-        title.AddThemeFontSizeOverride("font_size", Mathf.RoundToInt(unit * 0.32f));
+        title.AddThemeFontSizeOverride("font_size", Mathf.RoundToInt(unit * 0.30f));
         title.Visible = editing;
-        buttons["auto"].Text = autoHide ? "齿轮自动隐藏 ✓" : "齿轮自动隐藏 ×";
+
+        buttons["hideKeys"].Text = shortcutsHidden ? "隐藏悬浮键 ✓" : "隐藏悬浮键 ×";
+        buttons["auto"].Text = autoHide ? "头像自动隐藏 ✓" : "头像自动隐藏 ×";
         buttons["warm"].Text = CombatAssetWarmup.Enabled ? "战斗预载 ✓" : "战斗预载 ×";
         buttons["hotkeys"].Text = showModHotkeys ? "模组快捷键栏 ✓" : "模组快捷键栏 ×";
         for (int i = 0; i < MenuItems.Length; i++)
@@ -227,8 +370,8 @@ public partial class TouchShortcuts : CanvasLayer
             bool isLastAlone = i == MenuItems.Length - 1 && MenuItems.Length % 2 == 1;
             float cx = isLastAlone ? panel.Size.X * 0.5f : panel.Size.X * (i % 2 == 0 ? 0.26f : 0.74f);
             float bw = isLastAlone ? panel.Size.X * 0.92f : panel.Size.X * 0.45f;
-            Vector2 center = panel.Position + new Vector2(cx, unit * 0.80f + (row + 0.5f) * rowHeight);
-            Place(button, center, new Vector2(bw, Mathf.Min(unit * 0.74f, rowHeight * 0.86f)), unit * 0.23f);
+            Vector2 center = panel.Position + new Vector2(cx, unit * 0.86f + (row + 0.5f) * rowHeight);
+            Place(button, center, new Vector2(bw, Mathf.Min(unit * 0.72f, rowHeight * 0.86f)), unit * 0.23f);
             button.Visible = editing;
         }
     }
@@ -257,6 +400,8 @@ public partial class TouchShortcuts : CanvasLayer
         foreach (var hk in ModHotkeys)
             if (Over(hk.Id))
                 return hk.Id;
+        if (Over("toggleHide"))
+            return "toggleHide";
         if (Over("gear"))
             return "gear";
         return editing ? "panel" : null;
@@ -370,6 +515,12 @@ public partial class TouchShortcuts : CanvasLayer
         {
             case "gear": editing = true; break;
             case "close": editing = false; Reveal(); break;
+            case "toggleHide":
+            case "hideKeys":
+                shortcutsHidden = !shortcutsHidden;
+                if (!shortcutsHidden)
+                    Reveal();
+                break;
             case "select": selected = selected == "confirm" ? "cancel" : "confirm"; break;
             case "sizeDown": key.Size = Mathf.Max(0.75f, key.Size - 0.1f); break;
             case "sizeUp": key.Size = Mathf.Min(1.5f, key.Size + 0.1f); break;

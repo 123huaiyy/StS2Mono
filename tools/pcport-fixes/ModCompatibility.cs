@@ -171,6 +171,17 @@ public static class ModCompatibility
         ModControlStore.FlushReport();
     }
 
+    internal static string GetActiveModIdOrFallback(string fallback)
+    {
+        lock (Sync)
+            return !string.IsNullOrWhiteSpace(activeModId) ? activeModId! : fallback;
+    }
+
+    internal static void MergeRewriteIntoReport(string modId, CompatRewriteResult rewrite)
+    {
+        MergeDllReport(modId, rewrite);
+    }
+
     /// <summary>
     /// Replaces AssemblyLoadContext.LoadFromAssemblyPath inside ModManager.TryLoadMod.
     /// Automatically rewrites the mod DLL for v0.114.0 &amp; iOS compatibility before loading.
@@ -184,10 +195,15 @@ public static class ModCompatibility
         MergeDllReport(modId, rewrite);
 
         if (rewrite.WasRewritten)
+        {
+            CompatAssemblyBridge.RegisterAdaptedPath(dllPath, rewrite.LoadedPath);
             Log.Info($"[StS2Mono] AutoCompat loaded adapted DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache}): {rewrite.LoadedPath}");
+        }
 
         ModCrashSentinel.UpdatePhase("载入托管程序集");
-        return context.LoadFromAssemblyPath(rewrite.LoadedPath);
+        Assembly loaded = context.LoadFromAssemblyPath(rewrite.LoadedPath);
+        CompatAssemblyBridge.RegisterLoadedAssembly(loaded, dllPath);
+        return loaded;
     }
 
     /// <summary>
@@ -218,24 +234,6 @@ public static class ModCompatibility
 
     public static Assembly? ResolveSibling(ResolveEventArgs args)
     {
-        Assembly? requester = args.RequestingAssembly;
-        if (requester == null || requester.IsDynamic)
-            return null;
-
-        string? directory = Path.GetDirectoryName(requester.Location);
-        if (directory == null)
-            return null;
-
-        // If requester was loaded from .sts2compat_cache, also check the active mod's original directory.
-        List<string> searchDirs = new();
-        if (IsModDirectory(directory))
-            searchDirs.Add(directory);
-        if (activeMod?.path is { Length: > 0 } modPath && Directory.Exists(modPath) && !searchDirs.Contains(modPath, StringComparer.OrdinalIgnoreCase))
-            searchDirs.Add(modPath);
-
-        if (searchDirs.Count == 0)
-            return null;
-
         var reference = new AssemblyName(args.Name);
         string? name = reference.Name;
         if (string.IsNullOrWhiteSpace(name) || name != Path.GetFileName(name) || name.Contains('\\'))
@@ -244,6 +242,46 @@ public static class ModCompatibility
         // Always redirect 0Harmony to our patched interpreter-compatible 0Harmony.
         if (string.Equals(name, "0Harmony", StringComparison.OrdinalIgnoreCase))
             return typeof(HarmonyLib.Harmony).Assembly;
+
+        // Reuse an already-loaded compatible assembly (e.g. RitsuLib.Runtime loaded by its variant loader).
+        foreach (Assembly loaded in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            try
+            {
+                if (loaded.IsDynamic)
+                    continue;
+                AssemblyName loadedName = loaded.GetName();
+                if (string.Equals(loadedName.Name, name, StringComparison.OrdinalIgnoreCase)
+                    && MatchesReference(reference, loadedName))
+                {
+                    return loaded;
+                }
+            }
+            catch
+            {
+                // Ignore broken assembly metadata.
+            }
+        }
+
+        Assembly? requester = args.RequestingAssembly;
+        if (requester == null || requester.IsDynamic)
+            return null;
+
+        // Prefer the requester's TRUE original mod directory (not .sts2compat_cache).
+        List<string> searchDirs = new();
+        string? origDir = CompatAssemblyBridge.GetOriginalDirectory(requester);
+        if (!string.IsNullOrEmpty(origDir) && IsModDirectory(origDir) && Directory.Exists(origDir))
+            searchDirs.Add(origDir);
+        string? locDir = Path.GetDirectoryName(requester.Location);
+        if (!string.IsNullOrEmpty(locDir) && IsModDirectory(locDir) && Directory.Exists(locDir)
+            && !searchDirs.Contains(locDir, StringComparer.OrdinalIgnoreCase))
+            searchDirs.Add(locDir);
+        if (activeMod?.path is { Length: > 0 } modPath && Directory.Exists(modPath)
+            && !searchDirs.Contains(modPath, StringComparer.OrdinalIgnoreCase))
+            searchDirs.Add(modPath);
+
+        if (searchDirs.Count == 0)
+            return null;
 
         foreach (string dir in searchDirs)
         {
@@ -263,11 +301,16 @@ public static class ModCompatibility
                 string modId = activeModId ?? requester.GetName().Name ?? name;
                 CompatRewriteResult rewrite = ModCompatRewriter.PrepareAssembly(modId, path);
                 MergeDllReport(modId, rewrite);
+                if (rewrite.WasRewritten)
+                    CompatAssemblyBridge.RegisterAdaptedPath(path, rewrite.LoadedPath);
 
                 var context = AssemblyLoadContext.GetLoadContext(requester);
                 Assembly? resolved = context?.LoadFromAssemblyPath(rewrite.LoadedPath);
                 if (resolved != null)
+                {
+                    CompatAssemblyBridge.RegisterLoadedAssembly(resolved, path);
                     Log.Info($"[StS2Mono] {requester.GetName().Name}: loaded dependency {resolved.FullName} from {rewrite.LoadedPath}");
+                }
                 return resolved;
             }
             catch (Exception error) when (error is IOException or BadImageFormatException or UnauthorizedAccessException)

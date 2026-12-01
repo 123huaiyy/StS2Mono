@@ -112,7 +112,14 @@ struct StS2ModHubRootView: View {
                 }
                 Group {
                     if tab == .mods {
-                        StS2ModManagerTabView(openWorkshop: { tab = .workshop })
+                        StS2ModManagerTabView(
+                            openWorkshop: { tab = .workshop },
+                            openWorkshopItem: { wid, title in
+                                let target = workshop.cachedItem(id: wid)
+                                    ?? SteamWorkshopItem(id: wid, appID: StS2Workshop.appID, title: title)
+                                path.append(.details(target))
+                            }
+                        )
                     } else {
                         StS2WorkshopTabView()
                     }
@@ -127,7 +134,9 @@ struct StS2ModHubRootView: View {
                     }
                 case .details(let item):
                     subPage("模组详情") {
-                        StS2WorkshopDetailsView(item: item)
+                        StS2WorkshopDetailsView(item: item, openDetails: { next in
+                            path.append(.details(next))
+                        })
                     }
                 }
             }
@@ -198,20 +207,42 @@ struct StS2ModHubRootView: View {
 
 // MARK: - Tab 1: Mod Manager & Auto-Compat Diagnostics
 
+private enum ModListGroupingMode: String, CaseIterable, Identifiable {
+    case categorized = "categorized"
+    case unified = "unified"
+    var id: String { rawValue }
+}
+
 private struct StS2ModManagerTabView: View {
     let openWorkshop: () -> Void
+    let openWorkshopItem: (UInt64, String) -> Void
     @ObservedObject private var manager = StS2ModManagerModel.shared
+    @ObservedObject private var steam = StS2SteamAccount.shared
+    @AppStorage("sts2ModListGroupingMode") private var groupingModeRaw = ModListGroupingMode.categorized.rawValue
     @State private var search = ""
     @State private var expandedModId: String?
+
+    private var groupingMode: ModListGroupingMode {
+        ModListGroupingMode(rawValue: groupingModeRaw) ?? .categorized
+    }
 
     private var filteredMods: [DiscoveredMod] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return manager.mods }
-        return manager.mods.filter {
-            $0.name.lowercased().contains(q)
-                || $0.id.lowercased().contains(q)
-                || $0.author.lowercased().contains(q)
+        return manager.mods.filter { mod in
+            mod.name.lowercased().contains(q)
+                || mod.id.lowercased().contains(q)
+                || mod.author.lowercased().contains(q)
+                || (mod.workshopID.map { String($0).contains(q) } ?? false)
         }
+    }
+
+    private var workshopMods: [DiscoveredMod] {
+        filteredMods.filter { $0.isRecognizedWorkshop }
+    }
+
+    private var nonWorkshopMods: [DiscoveredMod] {
+        filteredMods.filter { !$0.isRecognizedWorkshop }
     }
 
     var body: some View {
@@ -263,21 +294,66 @@ private struct StS2ModManagerTabView: View {
             }
 
             Section {
-                TextField("搜索已安装模组名称或 ID", text: $search)
+                TextField("搜索模组名称、ID 或工坊 ID", text: $search)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                if filteredMods.isEmpty {
-                    Text(manager.mods.isEmpty
-                         ? "暂未检测到模组。你可以从 Steam 创意工坊下载，或把解压后的模组放进 Documents/mods。"
-                         : "没有匹配的模组。")
+                HStack(spacing: 10) {
+                    Text("列表分类")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                } else {
-                    ForEach(filteredMods) { mod in
-                        modRow(mod)
+                    Spacer()
+                    Picker("列表分类", selection: $groupingModeRaw) {
+                        Text("分类显示").tag(ModListGroupingMode.categorized.rawValue)
+                        Text("全部一类").tag(ModListGroupingMode.unified.rawValue)
                     }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 220)
                 }
             } header: {
                 Text("已安装模组（\(filteredMods.count)） · 游戏版本 \(manager.report.gameVersion)")
+            }
+
+            if groupingMode == .categorized {
+                Section("工坊 Mod（\(workshopMods.count)）") {
+                    if workshopMods.isEmpty {
+                        Text(search.isEmpty
+                             ? "暂未检测到 Steam 创意工坊 Mod。可在「Steam 创意工坊」标签页订阅下载。"
+                             : "没有匹配的工坊 Mod。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(workshopMods) { mod in
+                            modRow(mod)
+                        }
+                    }
+                }
+
+                Section("非工坊 Mod（\(nonWorkshopMods.count)）") {
+                    if nonWorkshopMods.isEmpty {
+                        Text(search.isEmpty
+                             ? "暂未检测到非工坊 / 手动导入的 Mod。"
+                             : "没有匹配的非工坊 Mod。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(nonWorkshopMods) { mod in
+                            modRow(mod)
+                        }
+                    }
+                }
+            } else {
+                Section("全部模组（\(filteredMods.count)）") {
+                    if filteredMods.isEmpty {
+                        Text(manager.mods.isEmpty
+                             ? "暂未检测到模组。你可以从 Steam 创意工坊下载，或把解压后的模组放进 Documents/mods。"
+                             : "没有匹配的模组。")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(filteredMods) { mod in
+                            modRow(mod)
+                        }
+                    }
+                }
             }
         }
     }
@@ -292,13 +368,27 @@ private struct StS2ModManagerTabView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(mod.name).font(.body.weight(.semibold))
-                        sourceBadge(mod.isWorkshop ? "工坊" : "本地", color: mod.isWorkshop ? .blue : .gray)
+                        sourceBadge(
+                            mod.isRecognizedWorkshop ? "工坊 Mod" : "非工坊 Mod",
+                            color: mod.isRecognizedWorkshop ? .blue : .gray
+                        )
                         if let diag {
                             statusBadge(diag.status)
                         }
                     }
                     HStack(spacing: 8) {
                         Text(mod.id).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        if let wid = mod.workshopID {
+                            Text("工坊 ID: \(wid)")
+                                .font(.caption2.monospaced().weight(.medium))
+                                .foregroundStyle(.cyan)
+                        } else {
+                            Text("工坊 ID: 未知")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(spacing: 8) {
                         if !mod.version.isEmpty {
                             Text("v\(mod.version)").font(.caption2).foregroundStyle(.secondary)
                         }
@@ -328,7 +418,28 @@ private struct StS2ModManagerTabView: View {
             }
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let wid = mod.workshopID {
+                        HStack(spacing: 10) {
+                            Button {
+                                UIPasteboard.general.string = String(wid)
+                                manager.statusBanner = "已复制工坊 ID：\(wid)"
+                            } label: {
+                                Label("复制工坊 ID (\(wid))", systemImage: "doc.on.doc")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button {
+                                openWorkshopItem(wid, mod.name)
+                            } label: {
+                                Label("在工坊中查看", systemImage: "arrow.up.right.square")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!steam.workshopReady)
+                        }
+                    }
                     if !mod.author.isEmpty {
                         Text("作者：\(mod.author)").font(.caption).foregroundStyle(.secondary)
                     }
@@ -575,6 +686,9 @@ private struct StS2WorkshopItemRow: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title).font(.body).lineLimit(2)
+                Text("工坊 ID: \(item.id)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
                 StS2WorkshopItemStatus(item: item)
                 if !item.summary.isEmpty {
                     Text(item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -582,6 +696,20 @@ private struct StS2WorkshopItemRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+private struct StS2WorkshopSubscribedBadge: View {
+    let text: String
+    var color: Color = .green
+
+    var body: some View {
+        Label(text, systemImage: "checkmark.circle.fill")
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.20), in: Capsule())
+            .foregroundStyle(color)
     }
 }
 
@@ -604,24 +732,42 @@ private struct StS2WorkshopItemStatus: View {
         case .failed(let message):
             Text(message).font(.caption).foregroundStyle(.orange)
         case nil:
-            Text(caption).font(.caption).foregroundStyle(isWarning ? Color.orange : Color.secondary)
+            statusLine
         }
     }
 
-    private var caption: String {
-        if item.isCollection { return "合集：请点开查看合集内的单个模组" }
-        if item.banned { return "已被 Steam 下架" }
-        if !item.isContent { return "非模组内容" }
-        if workshop.isOnDisk(item) {
+    @ViewBuilder
+    private var statusLine: some View {
+        if item.isCollection {
+            Text("合集：请点开查看合集内的单个模组").font(.caption).foregroundStyle(.secondary)
+        } else if item.banned {
+            Text("已被 Steam 下架").font(.caption).foregroundStyle(.orange)
+        } else if !item.isContent {
+            Text("非模组内容").font(.caption).foregroundStyle(.secondary)
+        } else if workshop.isSubscribed(item) && workshop.isOnDisk(item) {
             let size = workshop.record.entries[item.id]?.size ?? 0
-            let base = size > 0 ? "已安装 · \(formatBytes(size))" : "已安装"
-            return workshop.record.needsUpdate(item) ? base + " · 有更新" : base
+            let needsUpd = workshop.record.needsUpdate(item)
+            let suffix = size > 0 ? " · \(formatBytes(size))" : ""
+            Label(
+                needsUpd ? "已订阅 · 已安装\(suffix) · 有更新" : "已订阅 · 已安装\(suffix)",
+                systemImage: "checkmark.circle.fill"
+            )
+            .font(.caption.weight(.medium))
+            .foregroundStyle(needsUpd ? .orange : .green)
+        } else if workshop.isSubscribed(item) {
+            let suffix = item.fileSize > 0 ? " · \(formatBytes(item.fileSize))" : ""
+            Label("已订阅 · 待下载\(suffix)", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.green)
+        } else if workshop.isOnDisk(item) {
+            let size = workshop.record.entries[item.id]?.size ?? 0
+            let suffix = size > 0 ? " · \(formatBytes(size))" : ""
+            Text("本地已保留（未订阅）\(suffix)").font(.caption).foregroundStyle(.secondary)
+        } else {
+            Text(item.fileSize > 0 ? "未订阅 · \(formatBytes(item.fileSize))" : "未订阅")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
-        return item.fileSize > 0 ? "未下载 · \(formatBytes(item.fileSize))" : "未下载"
-    }
-
-    private var isWarning: Bool {
-        workshop.record.needsUpdate(item) || item.banned
     }
 }
 
@@ -682,10 +828,12 @@ private struct StS2WorkshopBrowseView: View {
                                 Text(item.title)
                                     .font(.subheadline.weight(.semibold))
                                     .lineLimit(2)
-                                if workshop.isOnDisk(item) {
-                                    Label("已安装", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                                if workshop.isSubscribed(item) && workshop.isOnDisk(item) {
+                                    Label("已订阅 · 已安装", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                                 } else if workshop.isSubscribed(item) {
-                                    Label("已订阅", systemImage: "arrow.down.circle").foregroundStyle(.teal)
+                                    Label("已订阅", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                                } else if workshop.isOnDisk(item) {
+                                    Label("本地已保留", systemImage: "internaldrive").foregroundStyle(.secondary)
                                 } else {
                                     Label(item.isCollection ? "合集" : "查看详情", systemImage: item.isCollection ? "square.stack" : "chevron.right")
                                         .foregroundStyle(.secondary)
@@ -782,16 +930,274 @@ private struct StS2WorkshopCover: View {
     }
 }
 
+private struct StS2WorkshopDependencyRow: View {
+    let item: SteamWorkshopItem
+    let isIndirect: Bool
+    let onOpenDetails: ((SteamWorkshopItem) -> Void)?
+    @ObservedObject private var workshop = StS2WorkshopModel.shared
+    @ObservedObject private var steam = StS2SteamAccount.shared
+
+    private var isSubscribed: Bool { workshop.isSubscribed(item) }
+    private var isOnDisk: Bool { workshop.isOnDisk(item) }
+    private var needsUpdate: Bool { isOnDisk && workshop.record.needsUpdate(item) }
+    private var isBusy: Bool {
+        if workshop.changing.contains(item.id) { return true }
+        if case .queued = workshop.jobs[item.id] { return true }
+        if case .active = workshop.jobs[item.id] { return true }
+        return false
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            if let onOpenDetails {
+                Button {
+                    onOpenDetails(item)
+                } label: {
+                    infoBlock
+                }
+                .buttonStyle(.plain)
+            } else {
+                infoBlock
+            }
+
+            Spacer(minLength: 6)
+            trailingControl
+        }
+        .padding(.vertical, 3)
+    }
+
+    private var infoBlock: some View {
+        HStack(alignment: .center, spacing: 10) {
+            AsyncImage(url: URL(string: item.previewURL)) { image in
+                image.resizable().scaledToFill()
+            } placeholder: {
+                Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
+            }
+            .frame(width: 46, height: 46)
+            .background(Color(uiColor: .tertiarySystemFill))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(item.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    if isIndirect {
+                        Text("间接前置")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.purple.opacity(0.22), in: Capsule())
+                            .foregroundStyle(.purple)
+                    }
+                }
+                Text("工坊 ID: \(item.id)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                if case .active(let progress) = workshop.jobs[item.id] {
+                    ProgressView(value: progress.fraction)
+                    Text(progress.totalBytes > 0
+                         ? "下载中 \(Int(progress.fraction * 100))% · \(formatBytes(progress.totalBytes))"
+                         : "准备下载中…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else if case .queued = workshop.jobs[item.id] {
+                    Text("已加入下载队列…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if case .failed(let msg) = workshop.jobs[item.id] {
+                    Text(msg)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                } else if item.fileSize > 0 {
+                    Text(formatBytes(item.fileSize))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if onOpenDetails != nil {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var trailingControl: some View {
+        if isBusy {
+            ProgressView()
+                .frame(minWidth: 64)
+        } else if isSubscribed && isOnDisk && !needsUpdate {
+            VStack(alignment: .trailing, spacing: 2) {
+                StS2WorkshopSubscribedBadge(text: "已订阅", color: .green)
+                Text("已安装")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+        } else if isSubscribed {
+            VStack(alignment: .trailing, spacing: 4) {
+                StS2WorkshopSubscribedBadge(text: "已订阅", color: .green)
+                if item.downloadable {
+                    Button(needsUpdate ? "更新" : "下载") {
+                        workshop.download(item)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .disabled(!steam.workshopReady)
+                }
+            }
+        } else if item.downloadable {
+            Button {
+                Task { await workshop.subscribe(item) }
+            } label: {
+                Label("安装前置", systemImage: "plus.circle.fill")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!steam.workshopReady)
+        } else if item.banned {
+            Text("已下架")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+        } else {
+            Text("不可下载")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct StS2RequiredItemsSheet: View {
+    let mainItem: SteamWorkshopItem
+    let resolvedDeps: ResolvedWorkshopDependencies
+    let onSubscribeWithDeps: () -> Void
+    let onSubscribeOnlyMain: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var workshop = StS2WorkshopModel.shared
+    @ObservedObject private var steam = StS2SteamAccount.shared
+
+    private var allDepItems: [SteamWorkshopItem] {
+        resolvedDeps.orderedIDs.compactMap { resolvedDeps.items[$0] }
+    }
+
+    private var missingDepItems: [SteamWorkshopItem] {
+        allDepItems.filter { dep in
+            dep.downloadable && (!workshop.isSubscribed(dep) || !workshop.isOnDisk(dep) || workshop.record.needsUpdate(dep))
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                List {
+                    Section {
+                        Text("「\(mainItem.title)」需要以下前置模组才能正常运行。已订阅的前置会显示绿色已订阅标记，未安装的可在此直接订阅并下载。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Section("所需前置物品（\(resolvedDeps.orderedIDs.count)）") {
+                        ForEach(resolvedDeps.orderedIDs, id: \.self) { id in
+                            if let dep = resolvedDeps.items[id] {
+                                StS2WorkshopDependencyRow(
+                                    item: dep,
+                                    isIndirect: !resolvedDeps.directIDs.contains(id),
+                                    onOpenDetails: nil
+                                )
+                            } else {
+                                HStack {
+                                    Text("工坊项目 \(id)")
+                                        .font(.subheadline)
+                                    Spacer()
+                                    if workshop.isSubscribedID(id) {
+                                        StS2WorkshopSubscribedBadge(text: "已订阅", color: .green)
+                                    } else if let url = SteamWorkshopItem(id: id).storeURL {
+                                        Link("查看", destination: url)
+                                            .font(.caption)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VStack(spacing: 8) {
+                    Button {
+                        dismiss()
+                        onSubscribeWithDeps()
+                    } label: {
+                        Label(
+                            missingDepItems.isEmpty
+                                ? "订阅并下载「\(mainItem.title)」"
+                                : "一键订阅并安装全部（含 \(missingDepItems.count) 个前置）",
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!steam.workshopReady)
+
+                    HStack(spacing: 12) {
+                        Button("仅订阅当前模组") {
+                            dismiss()
+                            onSubscribeOnlyMain()
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                        .disabled(!steam.workshopReady)
+
+                        Button("取消", role: .cancel) {
+                            dismiss()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+            }
+            .navigationTitle("需要额外的前置物品")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
 private struct StS2WorkshopDetailsView: View {
     let item: SteamWorkshopItem
+    let openDetails: (SteamWorkshopItem) -> Void
     @ObservedObject private var workshop = StS2WorkshopModel.shared
     @ObservedObject private var steam = StS2SteamAccount.shared
     @State private var details: SteamWorkshopItem?
-    @State private var dependencies: [UInt64: SteamWorkshopItem] = [:]
+    @State private var resolvedDeps = ResolvedWorkshopDependencies()
     @State private var loading = false
+    @State private var installingDeps = false
+    @State private var showRequiredItemsSheet = false
+    @State private var copiedID = false
     @State private var failure: String?
 
     private var current: SteamWorkshopItem { details ?? item }
+
+    private var depItems: [SteamWorkshopItem] {
+        resolvedDeps.orderedIDs.compactMap { resolvedDeps.items[$0] }
+    }
+
+    private var missingDeps: [SteamWorkshopItem] {
+        depItems.filter { dep in
+            dep.downloadable && (!workshop.isSubscribed(dep) || !workshop.isOnDisk(dep) || workshop.record.needsUpdate(dep))
+        }
+    }
+
+    private var unsubscribedDeps: [SteamWorkshopItem] {
+        depItems.filter { dep in
+            dep.downloadable && !workshop.isSubscribed(dep)
+        }
+    }
 
     var body: some View {
         List {
@@ -800,17 +1206,51 @@ private struct StS2WorkshopDetailsView: View {
                     .frame(maxWidth: 420)
                     .frame(maxWidth: .infinity)
                 Text(current.title).font(.title3.weight(.semibold))
+                HStack(spacing: 8) {
+                    Text("工坊 ID: \(current.id)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Button {
+                        UIPasteboard.general.string = String(current.id)
+                        copiedID = true
+                    } label: {
+                        Label(copiedID ? "已复制" : "复制 ID", systemImage: copiedID ? "checkmark" : "doc.on.doc")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                }
                 if current.downloadable {
                     if workshop.changing.contains(current.id) {
                         ProgressView()
                     } else if !workshop.isSubscribed(current) {
                         Button {
-                            Task { await workshop.subscribe(current) }
+                            if !current.isCollection && !missingDeps.isEmpty {
+                                showRequiredItemsSheet = true
+                            } else {
+                                Task { await workshop.subscribe(current) }
+                            }
                         } label: {
-                            Label("订阅并下载", systemImage: "plus.circle.fill")
+                            Label(
+                                (!current.isCollection && !missingDeps.isEmpty)
+                                    ? "订阅并下载（含 \(missingDeps.count) 项前置）"
+                                    : "订阅并下载",
+                                systemImage: "plus.circle.fill"
+                            )
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(!steam.workshopReady)
+
+                        if !current.isCollection && !resolvedDeps.orderedIDs.isEmpty {
+                            if missingDeps.isEmpty {
+                                Label("全部 \(resolvedDeps.orderedIDs.count) 个前置依赖已订阅并安装", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else {
+                                Label("需要 \(resolvedDeps.orderedIDs.count) 个前置依赖（尚有 \(missingDeps.count) 项未安装，点击订阅将引导安装）", systemImage: "puzzlepiece.extension.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
                     } else {
                         StS2WorkshopItemStatus(item: current)
                         HStack(spacing: 12) {
@@ -832,23 +1272,59 @@ private struct StS2WorkshopDetailsView: View {
                 if !desc.isEmpty {
                     Text(desc).font(.callout).textSelection(.enabled)
                 }
-                if loading { ProgressView("正在读取详情…") }
+                if loading { ProgressView("正在读取详情与前置依赖…") }
                 if let failure { Text(failure).font(.footnote).foregroundStyle(.orange) }
             }
 
-            if let childIDs = details?.childIDs, !childIDs.isEmpty {
-                Section(current.isCollection ? "合集内容" : "前置依赖模组") {
-                    ForEach(childIDs, id: \.self) { id in
-                        if let dep = dependencies[id] {
-                            NavigationLink(value: WorkshopRoute.details(dep)) {
-                                StS2WorkshopItemRow(item: dep)
+            if !resolvedDeps.orderedIDs.isEmpty {
+                Section {
+                    if !missingDeps.isEmpty {
+                        Button {
+                            Task {
+                                installingDeps = true
+                                defer { installingDeps = false }
+                                await workshop.subscribeAndDownloadAll(missingDeps)
                             }
-                        } else if let url = SteamWorkshopItem(id: id).storeURL {
-                            Link(destination: url) {
-                                Label("工坊项目 \(id)", systemImage: "arrow.up.right.square")
+                        } label: {
+                            HStack(spacing: 8) {
+                                if installingDeps {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                }
+                                Text(batchDependencyButtonTitle)
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!steam.workshopReady || installingDeps)
+                    }
+
+                    ForEach(resolvedDeps.orderedIDs, id: \.self) { id in
+                        if let dep = resolvedDeps.items[id] {
+                            StS2WorkshopDependencyRow(
+                                item: dep,
+                                isIndirect: !current.isCollection && !resolvedDeps.directIDs.contains(id),
+                                onOpenDetails: openDetails
+                            )
+                        } else {
+                            HStack {
+                                if let url = SteamWorkshopItem(id: id).storeURL {
+                                    Link(destination: url) {
+                                        Label("工坊项目 \(id)", systemImage: "arrow.up.right.square")
+                                    }
+                                } else {
+                                    Text("工坊项目 \(id)")
+                                }
+                                Spacer()
+                                if workshop.isSubscribedID(id) {
+                                    StS2WorkshopSubscribedBadge(text: "已订阅", color: .green)
+                                }
                             }
                         }
                     }
+                } header: {
+                    Text(dependencySectionHeader)
                 }
             }
 
@@ -860,23 +1336,56 @@ private struct StS2WorkshopDetailsView: View {
                 }
             }
         }
+        .sheet(isPresented: $showRequiredItemsSheet) {
+            StS2RequiredItemsSheet(
+                mainItem: current,
+                resolvedDeps: resolvedDeps,
+                onSubscribeWithDeps: {
+                    let batch = missingDeps + [current]
+                    Task { await workshop.subscribeAndDownloadAll(batch) }
+                },
+                onSubscribeOnlyMain: {
+                    Task { await workshop.subscribe(current) }
+                }
+            )
+        }
         .task(id: item.id) {
+            copiedID = false
             await loadDetails()
         }
+    }
+
+    private var dependencySectionHeader: String {
+        let total = resolvedDeps.orderedIDs.count
+        if current.isCollection {
+            return "合集内容（\(total)）"
+        }
+        if missingDeps.isEmpty {
+            return "前置依赖模组（\(total) · 已全部订阅并安装）"
+        }
+        return "前置依赖模组（\(total) · 待安装 \(missingDeps.count) 项）"
+    }
+
+    private var batchDependencyButtonTitle: String {
+        if current.isCollection {
+            return "一键订阅并安装合集未安装项（\(missingDeps.count) 项）"
+        }
+        if unsubscribedDeps.isEmpty {
+            return "一键下载全部已订阅前置（\(missingDeps.count) 项）"
+        }
+        return "一键订阅并安装全部缺失前置（\(missingDeps.count) 项）"
     }
 
     private func loadDetails() async {
         loading = true
         failure = nil
         defer { loading = false }
+        await workshop.ensureSubscribedLoaded()
         do {
             let fetched = try await workshop.details(ids: [item.id], full: true)
             guard let first = fetched.first else { return }
             details = first
-            if let childIDs = first.childIDs, !childIDs.isEmpty {
-                let deps = try await workshop.details(ids: childIDs)
-                dependencies = Dictionary(deps.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            }
+            resolvedDeps = try await workshop.resolveDependencies(for: first)
         } catch is CancellationError {
         } catch {
             failure = (error as? LocalizedError)?.errorDescription ?? SteamSignIn.message(error)
