@@ -133,8 +133,8 @@ SWIFT_TOOLCHAIN_LIB="$(dirname "$SWIFTC")/../lib/swift/iphoneos"
     "${NATIVE_LIBS[@]}" \
     -L "$SDK/usr/lib/swift" -L "$SWIFT_TOOLCHAIN_LIB" -Wl,-rpath,/usr/lib/swift \
     -framework Foundation -framework Security -framework CryptoKit -framework Network -framework UIKit \
-    -framework SwiftUI -framework Combine -framework CoreImage -framework WebKit -framework Compression \
-    -lc++ -lz -llzma -liconv
+    -framework SwiftUI -framework Combine -framework CoreImage -framework WebKit \
+    -lc++ -lz -llzma -lcompression -liconv
 codesign --force --sign - "$OUT/StS2Mono.dylib"
 echo "::endgroup::"
 

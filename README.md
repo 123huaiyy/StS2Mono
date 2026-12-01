@@ -61,3 +61,24 @@ Harmony 平时靠改写方法的机器码来打补丁（MonoMod.Core），iOS �
 用 .NET 9 编译 `tools/pcport-fixes/StS2Mono.GameFixes.csproj`，传入 `-p:GameDir=<含新版 sts2.dll 和 GodotSharp.dll 的目录>`。编译 `tools/pcport/pcport.csproj` 后，以原版 `sts2.dll`、输出路径和编译产出的 `StS2Mono.GameFixes.dll` 为参数运行。用 `python tools/pcport/package_ios.py --help` 查看打包输入。
 
 真机测试依次验证无模组启动和战斗、点牌与点目标、拖牌与双指取消、手柄切换，再加入已知成功的模组和一个失败样本。出现错误时对照 `Documents/logs/` 的 Godot 日志和 `Documents/dotnet/` 的 `bridge.log`、`console.log`。依赖缺失、Windows 原生 DLL 和游戏 API 变更会在不同阶段出现，修复需要与具体异常对应。
+
+## 0.114.0 iOS 工坊与自动兼容版
+
+升级游戏本体至 `v0.114.0`（Bundle ID `cv.o.sts2.v0114`，保留全部 iPhone/iPad 多设备适配、触控与战斗预载、字体回退），新增三大能力：
+
+- **内置模组自动兼容与旧版模组适配引擎**：
+  - `tools/pcport/LegacyCompatShims.cs` 在打包阶段直接向 `v0.114.0` `sts2.dll` 注入 14 个面向旧版模组（`v0.103`/`v0.111`/`v0.113`）的向后兼容重载（覆盖 `CardModel.UpgradeInternal`/`DowngradeInternal`、`Creature.DamageBlockInternal`、`CreatureCmd.LoseMaxHp`、`VfxCmd.PlayOnCreature*`、`CardSelectCmd.FromChooseABundleScreen`、`CharacterModel.AddDetailsTo` 与旧人称属性、`Player.PopulateCombatState` 等）。
+  - `tools/pcport-fixes/ModCompatRewriter.cs` 在设备上加载模组 DLL 之前使用 `Mono.Cecil` 执行 6 阶段 IL 兼容改写，结果按 SHA-256 缓存至 `Documents/mods/.sts2compat_cache/`（仍位于 `Documents/mods/` 内，完整保留 StS2Mono 解释器的 Android 伪装与 C 层签名漂移适配）：
+    1. P/Invoke 审计与安全垫片（自动将 `user32`/`winmm`/`shell32`/`dwmapi`/`steam_api*` 及无害 `kernel32` 控制台调用替换为安全空实现）；
+    2. 旧版虚方法重写与新增抽象成员适配（自动桥接 `AbstractModel.AfterDeath` 4参→5参等虚方法漂移、自动补全 `NFtue.SeenOnShowId` 等 `v0.114.0` 新增抽象成员、自动将基类已移除或降级为非虚的重写转为 `NewSlot`）；
+    3. 通用签名漂移改写（支持末尾/中间插入默认参数、裁剪多余参数、返回值调整及 `Creature.LoseHpInternal` → `HpLossResult` 垫片）；
+    4. 框架自动修复（统一 `0Harmony` 版本、自动为任意版本 `RitsuLib` 注入 `PatchInliningGuard` 解释器适配）；
+    5. 跨平台 IO 与桌面 API 重写（反斜杠路径归一、iOS 大小写不敏感路径回退、`Process.Start` 拦截）；
+    6. 已移除游戏类型诊断。
+  - `tools/pcport-fixes/PckCompatSanitizer.cs` 在加载模组 `.pck` 前检测 `GST2` `.ctex` 中的桌面 BC1–BC5 / S3TC 压缩纹理并自动在设备端软件转码为 iOS Metal 兼容的 `FORMAT_RGBA8`，同时审计 `.gdshader`。
+  - `tools/pcport-fixes/ModCrashSentinel.cs` 提供写入即刷盘的崩溃哨兵：若某模组在加载或初始化期间导致闪退，下次启动自动隔离并记录原因，保证游戏不陷入闪退循环。
+- **内置原生 SwiftUI Steam 创意工坊与模组开关管理器**（`src/workshop/`，集成于 `StS2Mono.dylib`，最低 iOS 16.0）：
+  - 基于 SwiftSteam 协议栈与 Steam 许可验证（`awaitPersonalLicenseList` + `includesApp(2868840)`），严格限定仅拥有《杀戮尖塔 2》（AppID `2868840`）正版许可的 Steam 账号可浏览、搜索、订阅、下载并更新创意工坊模组；
+  - 统管所有来源模组（Steam 创意工坊 + 手动导入 `Documents/mods/`），支持单个模组一键开关、隔离恢复、一键查看自动兼容改写明细及关闭自动兼容开关；状态通过 `Documents/mods_control.json` 与 `Documents/mods_compat_report.json` 与游戏端 `ModManager` 双向同步；
+  - 可通过悬浮齿轮菜单「工坊与模组」或游戏内模组界面「获取模组」按钮直接唤起。
+- **可选 PC 模组虚拟快捷键栏**（`TouchShortcuts.cs`）：齿轮菜单中可按需开启底部 `F1` / `Tab` / `Esc` / `右键` 悬浮条，方便唤起桌面模组的配置菜单，并与手柄自动隐藏逻辑联动。
