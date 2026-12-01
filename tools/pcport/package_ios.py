@@ -8,7 +8,6 @@ import shutil
 import struct
 import tempfile
 import zipfile
-from copy import copy
 from pathlib import Path
 
 
@@ -118,6 +117,17 @@ def write_pack(source, destination, release_info):
         destination.write(struct.pack("<I", len(label)) + label + PACK_ENTRY.pack(*entry))
 
 
+def clone_zip_info(entry):
+    """Build a clean ZipInfo without stale ZIP64 extra fields or offsets."""
+    cloned = zipfile.ZipInfo(filename=entry.filename, date_time=entry.date_time)
+    cloned.compress_type = entry.compress_type
+    cloned.comment = entry.comment
+    cloned.create_system = 3 if (entry.external_attr >> 16) else entry.create_system
+    cloned.internal_attr = entry.internal_attr
+    cloned.external_attr = entry.external_attr
+    return cloned
+
+
 def pack_app(source_ipa, game, out, release_info, version=VERSION, bundle_id=BUNDLE_ID):
     with zipfile.ZipFile(source_ipa) as previous, zipfile.ZipFile(out, "x") as result:
         info = plistlib.loads(previous.read(APP + "Info.plist"))
@@ -141,17 +151,26 @@ def pack_app(source_ipa, game, out, release_info, version=VERSION, bundle_id=BUN
                 "UIInterfaceOrientationLandscapeRight",
             ],
         })
-        for entry in previous.infolist():
+        entries = previous.infolist()
+        pck_name = APP + "sts2.pck"
+        pck_entries = [entry for entry in entries if entry.filename == pck_name]
+        if len(pck_entries) != 1:
+            raise ValueError(f"expected exactly one {pck_name} entry, found {len(pck_entries)}")
+        # Write all small metadata/executable/framework entries before the >2 GiB sts2.pck
+        # so Info.plist and Mach-O binaries stay at standard ZIP 2.0 offsets (<2 GiB).
+        ordered_entries = [entry for entry in entries if entry.filename != pck_name] + pck_entries
+        for entry in ordered_entries:
             name = entry.filename
-            if name == APP + "sts2.pck":
-                with (game / "SlayTheSpire2.pck").open("rb") as src, result.open(copy(entry), "w", force_zip64=True) as dst:
+            dst_info = clone_zip_info(entry)
+            if name == pck_name:
+                with (game / "SlayTheSpire2.pck").open("rb") as src, result.open(dst_info, "w", force_zip64=True) as dst:
                     write_pack(src, dst, release_info)
             elif name == APP + "release_info.json":
-                result.writestr(copy(entry), release_info)
+                result.writestr(dst_info, release_info)
             elif name == APP + "Info.plist":
-                result.writestr(copy(entry), plistlib.dumps(info, sort_keys=False))
+                result.writestr(dst_info, plistlib.dumps(info, sort_keys=False))
             else:
-                with previous.open(entry) as src, result.open(copy(entry), "w") as dst:
+                with previous.open(entry) as src, result.open(dst_info, "w") as dst:
                     shutil.copyfileobj(src, dst, 1024 * 1024)
 
 
@@ -176,7 +195,7 @@ def pack_dotnet(previous_dotnet, mono, game_assembly, game_fixes, out, extra_ass
         previous.getinfo("dotnet/System.Private.CoreLib.dll")
         for entry in previous.infolist():
             if entry.filename not in replacements and not entry.filename.endswith(".pdb"):
-                result.writestr(copy(entry), previous.read(entry))
+                result.writestr(clone_zip_info(entry), previous.read(entry))
         for name, path in replacements.items():
             result.write(path, name)
 
