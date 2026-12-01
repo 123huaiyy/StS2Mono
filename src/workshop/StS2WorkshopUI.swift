@@ -121,7 +121,9 @@ struct StS2ModHubRootView: View {
                             }
                         )
                     } else {
-                        StS2WorkshopTabView()
+                        StS2WorkshopTabView(openDetails: { item in
+                            path.append(.details(item))
+                        })
                     }
                 }
             }
@@ -170,6 +172,12 @@ struct StS2ModHubRootView: View {
                 modManager.reload()
                 if tab == .workshop && steam.workshopReady {
                     Task { await workshop.refresh() }
+                } else if tab == .mods {
+                    workshop.resetPreviewFetchAttempts()
+                    let ids = modManager.mods.compactMap(\.workshopID)
+                    if !ids.isEmpty {
+                        Task { await workshop.ensurePreviewURLs(for: ids) }
+                    }
                 }
             } label: {
                 Image(systemName: "arrow.clockwise")
@@ -218,6 +226,7 @@ private struct StS2ModManagerTabView: View {
     let openWorkshopItem: (UInt64, String) -> Void
     @ObservedObject private var manager = StS2ModManagerModel.shared
     @ObservedObject private var steam = StS2SteamAccount.shared
+    @ObservedObject private var workshop = StS2WorkshopModel.shared
     @AppStorage("sts2ModListGroupingMode") private var groupingModeRaw = ModListGroupingMode.categorized.rawValue
     @State private var search = ""
     @State private var expandedModId: String?
@@ -226,14 +235,20 @@ private struct StS2ModManagerTabView: View {
         ModListGroupingMode(rawValue: groupingModeRaw) ?? .categorized
     }
 
+    private var workshopIDsKey: String {
+        manager.mods.compactMap(\.workshopID).sorted().map(String.init).joined(separator: ",")
+    }
+
     private var filteredMods: [DiscoveredMod] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return manager.mods }
+        let extractedID = StS2WorkshopModel.extractWorkshopIDQuery(search)
         return manager.mods.filter { mod in
             mod.name.lowercased().contains(q)
                 || mod.id.lowercased().contains(q)
                 || mod.author.lowercased().contains(q)
                 || (mod.workshopID.map { String($0).contains(q) } ?? false)
+                || (extractedID != nil && mod.workshopID == extractedID)
         }
     }
 
@@ -356,15 +371,23 @@ private struct StS2ModManagerTabView: View {
                 }
             }
         }
+        .task(id: "\(workshopIDsKey)-\(steam.workshopReady)") {
+            let ids = manager.mods.compactMap(\.workshopID)
+            if !ids.isEmpty {
+                await workshop.ensurePreviewURLs(for: ids)
+            }
+        }
     }
 
     private func modRow(_ mod: DiscoveredMod) -> some View {
         let diag = manager.compatInfo(for: mod.id)
         let quarantined = manager.control.quarantined[mod.id] != nil
         let isExpanded = expandedModId == mod.id
+        let remotePreview = mod.workshopID.flatMap { workshop.previewURL(for: $0) }
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 10) {
+                StS2ModThumbnail(mod: mod, remoteURL: remotePreview)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(mod.name).font(.body.weight(.semibold))
@@ -495,12 +518,71 @@ private struct StS2ModManagerTabView: View {
     }
 }
 
+private struct StS2ModThumbnail: View {
+    let mod: DiscoveredMod
+    let remoteURL: URL?
+
+    var body: some View {
+        Group {
+            if let remoteURL {
+                AsyncImage(url: remoteURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    case .failure:
+                        localOrPlaceholder
+                    case .empty:
+                        localOrPlaceholder
+                    @unknown default:
+                        localOrPlaceholder
+                    }
+                }
+            } else {
+                localOrPlaceholder
+            }
+        }
+        .frame(width: 54, height: 54)
+        .background(Color(uiColor: .tertiarySystemFill))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private var localOrPlaceholder: some View {
+        if let path = mod.localIconPath, let uiImage = UIImage(contentsOfFile: path) {
+            Image(uiImage: uiImage)
+                .resizable()
+                .scaledToFill()
+        } else {
+            ZStack {
+                LinearGradient(
+                    colors: mod.isRecognizedWorkshop
+                        ? [Color.blue.opacity(0.28), Color.cyan.opacity(0.14)]
+                        : [Color.purple.opacity(0.25), Color.teal.opacity(0.14)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Image(systemName: mod.isRecognizedWorkshop ? "square.stack.3d.up.fill" : "puzzlepiece.extension.fill")
+                    .font(.title3)
+                    .foregroundStyle(mod.isRecognizedWorkshop ? Color.cyan : Color.purple)
+            }
+        }
+    }
+}
+
 // MARK: - Tab 2: Steam Workshop (Gated by AppID 2868840 Ownership)
 
 private struct StS2WorkshopTabView: View {
+    let openDetails: (SteamWorkshopItem) -> Void
     @ObservedObject private var steam = StS2SteamAccount.shared
     @ObservedObject private var workshop = StS2WorkshopModel.shared
     @State private var showSignIn = false
+    @State private var quickIDInput = ""
+    @State private var lookingUpID = false
+    @State private var quickIDError: String?
 
     var body: some View {
         Form {
@@ -546,7 +628,30 @@ private struct StS2WorkshopTabView: View {
             if steam.workshopReady {
                 Section("创意工坊") {
                     NavigationLink(value: WorkshopRoute.browse) {
-                        Label("浏览与搜索创意工坊", systemImage: "magnifyingglass")
+                        Label("浏览与搜索创意工坊（支持按模组 ID 搜索）", systemImage: "magnifyingglass")
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            TextField("输入工坊 ID 或粘贴工坊链接直达", text: $quickIDInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .submitLabel(.search)
+                                .onSubmit { Task { await submitQuickIDLookup() } }
+                            if lookingUpID {
+                                ProgressView()
+                            } else {
+                                Button("按 ID 查找") {
+                                    Task { await submitQuickIDLookup() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(quickIDInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        if let quickIDError {
+                            Text(quickIDError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                     let pending = workshop.pending
                     if !pending.isEmpty {
@@ -661,6 +766,31 @@ private struct StS2WorkshopTabView: View {
             }
         }
     }
+
+    private func submitQuickIDLookup() async {
+        guard !lookingUpID else { return }
+        guard let wid = StS2WorkshopModel.extractWorkshopIDQuery(quickIDInput) else {
+            quickIDError = "请输入 6~14 位纯数字工坊 ID（如 3737335127），或粘贴含 ?id= 的 Steam 工坊链接。"
+            return
+        }
+        lookingUpID = true
+        quickIDError = nil
+        defer { lookingUpID = false }
+        do {
+            switch try await workshop.lookupByID(wid) {
+            case .found(let item):
+                quickIDInput = ""
+                openDetails(item)
+            case .wrongApp(let appID, let title):
+                quickIDError = "工坊 ID \(wid)（「\(title)」）属于其他游戏（AppID \(appID)），不是《杀戮尖塔2》模组。"
+            case .notFound:
+                quickIDError = "未找到工坊 ID 为 \(wid) 的模组（可能已被删除、设为私密或 ID 输入有误）。"
+            }
+        } catch is CancellationError {
+        } catch {
+            quickIDError = (error as? LocalizedError)?.errorDescription ?? SteamSignIn.message(error)
+        }
+    }
 }
 
 // MARK: - Workshop Browse & Details Views (Adaptive for iPhone & iPad)
@@ -669,13 +799,53 @@ private func formatBytes(_ bytes: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
 }
 
+private func formatCompactCount(_ value: Int) -> String {
+    if value < 10_000 {
+        return "\(value)"
+    }
+    let wan = Double(value) / 10_000.0
+    if wan >= 100 {
+        return "\(Int(wan.rounded()))万"
+    }
+    let formatted = String(format: "%.1f", wan)
+    return (formatted.hasSuffix(".0") ? String(formatted.dropLast(2)) : formatted) + "万"
+}
+
+private enum WorkshopDateFormatters {
+    static let day: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    static let comment: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df
+    }()
+}
+
+private func formatDateShort(_ unixSeconds: UInt32) -> String? {
+    guard unixSeconds > 0 else { return nil }
+    return WorkshopDateFormatters.day.string(from: Date(timeIntervalSince1970: TimeInterval(unixSeconds)))
+}
+
+private func formatCommentTime(timestamp: UInt32?, fallback: String) -> String {
+    if let ts = timestamp, ts > 0 {
+        return WorkshopDateFormatters.comment.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+    return fallback
+}
+
 private struct StS2WorkshopItemRow: View {
     let item: SteamWorkshopItem
     @ObservedObject private var workshop = StS2WorkshopModel.shared
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            AsyncImage(url: URL(string: item.previewURL)) { image in
+            AsyncImage(url: item.normalizedPreviewURL) { image in
                 image.resizable().scaledToFill()
             } placeholder: {
                 Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
@@ -686,9 +856,21 @@ private struct StS2WorkshopItemRow: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title).font(.body).lineLimit(2)
-                Text("工坊 ID: \(item.id)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text("工坊 ID: \(item.id)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    if let comments = item.publicCommentCount {
+                        Label("\(formatCompactCount(comments)) 评论", systemImage: "bubble.left")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if item.hasHighNegativeRatio {
+                        Label("差评较多", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
                 StS2WorkshopItemStatus(item: item)
                 if !item.summary.isEmpty {
                     Text(item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -771,12 +953,22 @@ private struct StS2WorkshopItemStatus: View {
     }
 }
 
+private enum WorkshopBrowseSearchMode: String, CaseIterable, Identifiable {
+    case smart = "smart"
+    case exactID = "id"
+    var id: String { rawValue }
+}
+
 private struct StS2WorkshopBrowseView: View {
     @ObservedObject private var workshop = StS2WorkshopModel.shared
     @AppStorage("sts2WorkshopColumns") private var columns = UIDevice.current.userInterfaceIdiom == .pad ? 3 : 2
     @State private var order: SteamWorkshopRequests.Order = .trend
+    @State private var searchMode: WorkshopBrowseSearchMode = .smart
     @State private var search = ""
     @State private var submittedSearch = ""
+    @State private var forceKeywordSearch = false
+    @State private var idLookupBanner: String?
+    @State private var canFallbackToKeyword = false
     @State private var items: [SteamWorkshopItem] = []
     @State private var total = 0
     @State private var page: UInt32 = 0
@@ -789,18 +981,40 @@ private struct StS2WorkshopBrowseView: View {
         Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10, alignment: .top), count: columns == 3 ? 3 : 2)
     }
 
+    private var searchPlaceholder: String {
+        searchMode == .exactID
+            ? "输入工坊数字 ID（如 3737335127）或粘贴工坊链接"
+            : "搜索模组名称、工坊 ID 或工坊链接"
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    TextField("搜索《杀戮尖塔2》模组", text: $search)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($searchFocused)
-                        .submitLabel(.search)
-                        .onSubmit(submitSearch)
-                    Button("搜索", action: submitSearch)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        TextField(searchPlaceholder, text: $search)
+                            .textFieldStyle(.roundedBorder)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($searchFocused)
+                            .submitLabel(.search)
+                            .onSubmit(submitSearch)
+                        Button(searchMode == .exactID ? "按 ID 查找" : "搜索", action: submitSearch)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    HStack(spacing: 10) {
+                        Text("搜索方式")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("搜索方式", selection: $searchMode) {
+                            Text("名称 / 智能").tag(WorkshopBrowseSearchMode.smart)
+                            Text("按模组 ID").tag(WorkshopBrowseSearchMode.exactID)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 230)
+                        Spacer()
+                    }
                 }
                 HStack {
                     Picker("排序", selection: $order) {
@@ -820,14 +1034,54 @@ private struct StS2WorkshopBrowseView: View {
                     .frame(maxWidth: 160)
                 }
 
+                if let idLookupBanner {
+                    HStack(spacing: 8) {
+                        Label(idLookupBanner, systemImage: "number.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.cyan)
+                        Spacer()
+                        if canFallbackToKeyword {
+                            Button("改按名称搜索") {
+                                forceKeywordSearch = true
+                                searchMode = .smart
+                            }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                }
+
                 LazyVGrid(columns: grid, spacing: 10) {
                     ForEach(items) { item in
                         NavigationLink(value: WorkshopRoute.details(item)) {
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 StS2WorkshopCover(item: item)
                                 Text(item.title)
                                     .font(.subheadline.weight(.semibold))
                                     .lineLimit(2)
+                                HStack(spacing: 6) {
+                                    if let comments = item.publicCommentCount {
+                                        Label(formatCompactCount(comments), systemImage: "bubble.left")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if item.subscriptions > 0 {
+                                        Label(formatCompactCount(Int(item.subscriptions)), systemImage: "person.2")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if item.hasHighNegativeRatio {
+                                        Label("差评多", systemImage: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                .font(.caption2)
+                                .lineLimit(1)
+                                Text("ID: \(item.id)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
                                 if workshop.isSubscribed(item) && workshop.isOnDisk(item) {
                                     Label("已订阅 · 已安装", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                                 } else if workshop.isSubscribed(item) {
@@ -851,8 +1105,20 @@ private struct StS2WorkshopBrowseView: View {
                 if loading {
                     ProgressView().frame(maxWidth: .infinity).padding()
                 } else if let failure {
-                    Text(failure).font(.footnote).foregroundStyle(.orange)
-                    Button("重试") { Task { await load(reset: page == 0) } }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(failure).font(.footnote).foregroundStyle(.orange)
+                        HStack(spacing: 10) {
+                            Button("重试") { Task { await load(reset: page == 0) } }
+                                .buttonStyle(.bordered)
+                            if canFallbackToKeyword {
+                                Button("改按名称关键词搜索") {
+                                    forceKeywordSearch = true
+                                    searchMode = .smart
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
+                    }
                 } else if items.count < total {
                     Button("加载更多") { Task { await load(reset: false) } }
                         .buttonStyle(.bordered)
@@ -867,9 +1133,15 @@ private struct StS2WorkshopBrowseView: View {
             .padding()
         }
         .onChange(of: search) { text in
-            if text.isEmpty && order == .search { order = .trend }
+            if text.isEmpty && order == .search {
+                order = .trend
+                submittedSearch = ""
+                idLookupBanner = nil
+                canFallbackToKeyword = false
+                forceKeywordSearch = false
+            }
         }
-        .task(id: "\(order.rawValue)|\(submittedSearch)") {
+        .task(id: "\(order.rawValue)|\(searchMode.rawValue)|\(forceKeywordSearch)|\(submittedSearch)") {
             await load(reset: true)
         }
     }
@@ -878,6 +1150,7 @@ private struct StS2WorkshopBrowseView: View {
         let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         searchFocused = false
+        forceKeywordSearch = false
         submittedSearch = trimmed
         order = .search
     }
@@ -887,12 +1160,53 @@ private struct StS2WorkshopBrowseView: View {
         guard reset || !loading else { return }
         let req = UUID()
         requestID = req
-        if reset { items = []; total = 0; page = 0 }
+        if reset {
+            items = []
+            total = 0
+            page = 0
+            idLookupBanner = nil
+            canFallbackToKeyword = false
+        }
         loading = true
         failure = nil
         defer { if requestID == req { loading = false } }
 
         do {
+            if order == .search && reset {
+                let parsedID = StS2WorkshopModel.extractWorkshopIDQuery(submittedSearch)
+                let shouldLookupByID = (searchMode == .exactID) || (!forceKeywordSearch && parsedID != nil)
+                if shouldLookupByID {
+                    guard let wid = parsedID else {
+                        failure = "请输入有效的工坊数字 ID（6~14 位，如 3737335127）或包含 ?id= 的 Steam 工坊链接。"
+                        canFallbackToKeyword = false
+                        page = 1
+                        return
+                    }
+                    let outcome = try await workshop.lookupByID(wid)
+                    try Task.checkCancellation()
+                    guard requestID == req else { return }
+                    page = 1
+                    switch outcome {
+                    case .found(let found):
+                        items = [found]
+                        total = 1
+                        idLookupBanner = "已按工坊 ID \(wid) 精准查找到模组"
+                        canFallbackToKeyword = (searchMode == .smart)
+                    case .wrongApp(let appID, let title):
+                        items = []
+                        total = 0
+                        failure = "工坊 ID \(wid)（「\(title)」）属于其他游戏（AppID \(appID)），并非《杀戮尖塔2》（2868840）模组。"
+                        canFallbackToKeyword = false
+                    case .notFound:
+                        items = []
+                        total = 0
+                        failure = "未找到工坊 ID 为 \(wid) 的模组（可能已被作者删除、设为私密或 ID 输入有误）。"
+                        canFallbackToKeyword = (searchMode == .smart)
+                    }
+                    return
+                }
+            }
+
             let next = page + 1
             let result = try await workshop.browse(order: order, text: submittedSearch, page: next)
             try Task.checkCancellation()
@@ -918,7 +1232,7 @@ private struct StS2WorkshopCover: View {
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay {
                 GeometryReader { geo in
-                    AsyncImage(url: URL(string: item.previewURL)) { image in
+                    AsyncImage(url: item.normalizedPreviewURL) { image in
                         image.resizable().scaledToFill()
                     } placeholder: {
                         Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
@@ -968,7 +1282,7 @@ private struct StS2WorkshopDependencyRow: View {
 
     private var infoBlock: some View {
         HStack(alignment: .center, spacing: 10) {
-            AsyncImage(url: URL(string: item.previewURL)) { image in
+            AsyncImage(url: item.normalizedPreviewURL) { image in
                 image.resizable().scaledToFill()
             } placeholder: {
                 Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
@@ -992,9 +1306,16 @@ private struct StS2WorkshopDependencyRow: View {
                             .foregroundStyle(.purple)
                     }
                 }
-                Text("工坊 ID: \(item.id)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text("工坊 ID: \(item.id)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    if let comments = item.publicCommentCount {
+                        Label("\(formatCompactCount(comments))", systemImage: "bubble.left")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if case .active(let progress) = workshop.jobs[item.id] {
                     ProgressView(value: progress.fraction)
                     Text(progress.totalBytes > 0
@@ -1174,6 +1495,7 @@ private struct StS2WorkshopDetailsView: View {
     @ObservedObject private var workshop = StS2WorkshopModel.shared
     @ObservedObject private var steam = StS2SteamAccount.shared
     @State private var details: SteamWorkshopItem?
+    @State private var detailsSettled = false
     @State private var resolvedDeps = ResolvedWorkshopDependencies()
     @State private var loading = false
     @State private var installingDeps = false
@@ -1181,7 +1503,22 @@ private struct StS2WorkshopDetailsView: View {
     @State private var copiedID = false
     @State private var failure: String?
 
+    @State private var comments: [SteamWorkshopComment] = []
+    @State private var commentsTotal: Int?
+    @State private var commentsHasMore = false
+    @State private var commentsLoading = false
+    @State private var commentsLoadingMore = false
+    @State private var commentsError: String?
+    @State private var commentsLoadedOnce = false
+    @State private var commentsReloadToken = 0
+
+    private static let commentsPageSize = 15
+
     private var current: SteamWorkshopItem { details ?? item }
+
+    private var effectiveCommentCount: Int? {
+        commentsTotal ?? current.publicCommentCount ?? item.publicCommentCount
+    }
 
     private var depItems: [SteamWorkshopItem] {
         resolvedDeps.orderedIDs.compactMap { resolvedDeps.items[$0] }
@@ -1200,25 +1537,91 @@ private struct StS2WorkshopDetailsView: View {
     }
 
     var body: some View {
-        List {
-            Section {
-                StS2WorkshopCover(item: current)
-                    .frame(maxWidth: 420)
-                    .frame(maxWidth: .infinity)
-                Text(current.title).font(.title3.weight(.semibold))
-                HStack(spacing: 8) {
-                    Text("工坊 ID: \(current.id)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                    Button {
-                        UIPasteboard.general.string = String(current.id)
-                        copiedID = true
-                    } label: {
-                        Label(copiedID ? "已复制" : "复制 ID", systemImage: copiedID ? "checkmark" : "doc.on.doc")
-                            .font(.caption2)
+        ScrollViewReader { proxy in
+            List {
+                Section {
+                    StS2WorkshopCover(item: current)
+                        .frame(maxWidth: 420)
+                        .frame(maxWidth: .infinity)
+                    Text(current.title).font(.title3.weight(.semibold))
+                    HStack(spacing: 8) {
+                        Text("工坊 ID: \(current.id)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Button {
+                            UIPasteboard.general.string = String(current.id)
+                            copiedID = true
+                        } label: {
+                            Label(copiedID ? "已复制" : "复制 ID", systemImage: copiedID ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 12) {
+                            Button {
+                                withAnimation {
+                                    proxy.scrollTo("workshop-comments-anchor", anchor: .top)
+                                }
+                            } label: {
+                                if let count = effectiveCommentCount {
+                                    Label("\(count) 条评论", systemImage: "bubble.left.and.bubble.right")
+                                        .foregroundStyle(.cyan)
+                                } else {
+                                    Label("查看评论", systemImage: "bubble.left")
+                                        .foregroundStyle(.cyan)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            if current.subscriptions > 0 {
+                                Label("\(formatCompactCount(Int(current.subscriptions))) 订阅", systemImage: "person.2")
+                                    .foregroundStyle(.secondary)
+                            }
+                            if current.totalVotes > 0 {
+                                Label("\(formatCompactCount(Int(current.votesUp)))", systemImage: "hand.thumbsup")
+                                    .foregroundStyle(.green)
+                                Label("\(formatCompactCount(Int(current.votesDown)))", systemImage: "hand.thumbsdown")
+                                    .foregroundStyle(current.hasHighNegativeRatio ? .orange : .secondary)
+                            }
+                        }
+                        .font(.caption)
+
+                    let createdText = formatDateShort(current.timeCreated)
+                    let updatedText = formatDateShort(current.timeUpdated)
+                    if createdText != nil || updatedText != nil {
+                        HStack(spacing: 12) {
+                            if let createdText {
+                                Label("发布 \(createdText)", systemImage: "calendar")
+                            }
+                            if let updatedText {
+                                Label("更新 \(updatedText)", systemImage: "clock.arrow.circlepath")
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
                 }
+                .padding(.vertical, 2)
+
+                if current.banned {
+                    Label(
+                        current.banReason.isEmpty
+                            ? "此模组已被 Steam 封禁或下架，请勿安装来源不明的替代包。"
+                            : "此模组已被 Steam 封禁/下架：\(current.banReason)",
+                        systemImage: "exclamationmark.octagon.fill"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.red)
+                } else if current.hasHighNegativeRatio {
+                    Label(
+                        "此模组差评比例较高（踩 \(current.votesDown) / 赞 \(current.votesUp)），订阅前请务必查看下方评论区，谨防盗传或投毒模组。",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                }
+
                 if current.downloadable {
                     if workshop.changing.contains(current.id) {
                         ProgressView()
@@ -1328,10 +1731,121 @@ private struct StS2WorkshopDetailsView: View {
                 }
             }
 
-            if let url = current.storeURL {
-                Section("链接") {
-                    Link(destination: url) {
-                        Label("在 Safari 查看 Steam 创意工坊原页", systemImage: "safari")
+            Section {
+                HStack(spacing: 8) {
+                    Text("直连读取创意工坊公开评论，可对照辨别盗传、投毒与版本问题")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        commentsReloadToken += 1
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(commentsLoading || commentsLoadingMore)
+                }
+                .id("workshop-comments-anchor")
+
+                if (commentsLoading || !detailsSettled) && comments.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在读取创意工坊评论…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else if let commentsError, comments.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(commentsError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        HStack(spacing: 10) {
+                            Button("重试加载评论") {
+                                commentsReloadToken += 1
+                            }
+                            .buttonStyle(.bordered)
+                            if let cURL = current.commentsURL {
+                                Link(destination: cURL) {
+                                    Label("在 Safari 查看评论", systemImage: "safari")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } else if comments.isEmpty && commentsLoadedOnce {
+                    if let count = effectiveCommentCount, count > 0 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Steam 显示共有 \(count) 条评论，但当前未能读取到公开评论内容（可能需要登录网页端查看）。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let cURL = current.commentsURL {
+                                Link(destination: cURL) {
+                                    Label("在 Safari 打开评论区", systemImage: "safari")
+                                        .font(.caption)
+                                }
+                            }
+                        }
+                    } else {
+                        Text("暂无公开评论。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(comments) { comment in
+                        commentRow(comment)
+                    }
+
+                    if commentsHasMore {
+                        Button {
+                            Task { await loadComments(reset: false) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if commentsLoadingMore {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "text.bubble")
+                                }
+                                Text("加载更多评论（已显示 \(comments.count) / \(effectiveCommentCount ?? comments.count)）")
+                                    .font(.subheadline)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(commentsLoadingMore)
+                    }
+
+                    if let commentsError {
+                        HStack(spacing: 8) {
+                            Text(commentsError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("重试") {
+                                Task { await loadComments(reset: false) }
+                            }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            } header: {
+                Text(commentsSectionHeader)
+            }
+
+                if let url = current.storeURL {
+                    Section("链接") {
+                        Link(destination: url) {
+                            Label("在 Safari 查看 Steam 创意工坊原页", systemImage: "safari")
+                        }
+                        if let cURL = current.commentsURL {
+                            Link(destination: cURL) {
+                                Label("在 Safari 查看完整评论区", systemImage: "bubble.left.and.bubble.right")
+                            }
+                        }
                     }
                 }
             }
@@ -1351,8 +1865,62 @@ private struct StS2WorkshopDetailsView: View {
         }
         .task(id: item.id) {
             copiedID = false
+            details = nil
+            detailsSettled = false
+            resolvedDeps = ResolvedWorkshopDependencies()
+            comments = []
+            commentsTotal = nil
+            commentsHasMore = false
+            commentsError = nil
+            commentsLoadedOnce = false
             await loadDetails()
         }
+        .task(id: "\(item.id)|\(detailsSettled)|\(commentsReloadToken)") {
+            guard detailsSettled else { return }
+            await loadComments(reset: true)
+        }
+    }
+
+    private func commentRow(_ comment: SteamWorkshopComment) -> some View {
+        let isAuthor = comment.hasAuthorBadge || (current.creator != 0 && comment.authorSteamID == current.creator)
+        let timeLabel = formatCommentTime(timestamp: comment.timestamp, fallback: comment.timeText)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(comment.author)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isAuthor ? .green : .primary)
+                    .lineLimit(1)
+                if isAuthor {
+                    Text("作者")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.green.opacity(0.22), in: Capsule())
+                        .foregroundStyle(.green)
+                }
+                Spacer(minLength: 6)
+                if !timeLabel.isEmpty {
+                    Text(timeLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            Text(comment.body)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var commentsSectionHeader: String {
+        if let count = effectiveCommentCount {
+            return "创意工坊评论（\(count) 条）"
+        }
+        return "创意工坊评论"
     }
 
     private var dependencySectionHeader: String {
@@ -1379,16 +1947,63 @@ private struct StS2WorkshopDetailsView: View {
     private func loadDetails() async {
         loading = true
         failure = nil
-        defer { loading = false }
+        defer {
+            loading = false
+            if !detailsSettled { detailsSettled = true }
+        }
         await workshop.ensureSubscribedLoaded()
         do {
             let fetched = try await workshop.details(ids: [item.id], full: true)
-            guard let first = fetched.first else { return }
-            details = first
-            resolvedDeps = try await workshop.resolveDependencies(for: first)
+            if let first = fetched.first {
+                details = first
+                detailsSettled = true
+                resolvedDeps = try await workshop.resolveDependencies(for: first)
+            } else {
+                detailsSettled = true
+            }
         } catch is CancellationError {
         } catch {
+            detailsSettled = true
             failure = (error as? LocalizedError)?.errorDescription ?? SteamSignIn.message(error)
+        }
+    }
+
+    private func loadComments(reset: Bool) async {
+        if reset {
+            guard !commentsLoading else { return }
+            commentsLoading = true
+        } else {
+            guard !commentsLoading && !commentsLoadingMore && commentsHasMore else { return }
+            commentsLoadingMore = true
+        }
+        commentsError = nil
+        defer {
+            if reset {
+                commentsLoading = false
+                commentsLoadedOnce = true
+            } else {
+                commentsLoadingMore = false
+            }
+        }
+
+        let targetItem = current
+        let start = reset ? 0 : comments.count
+        do {
+            let page = try await workshop.fetchComments(for: targetItem, start: start, count: Self.commentsPageSize)
+            try Task.checkCancellation()
+            guard targetItem.id == item.id else { return }
+            commentsTotal = page.totalCount
+            if reset {
+                comments = page.comments
+            } else {
+                var seen = Set(comments.map(\.id))
+                comments.append(contentsOf: page.comments.filter { seen.insert($0.id).inserted })
+            }
+            commentsHasMore = page.hasMore && comments.count < page.totalCount
+        } catch is CancellationError {
+        } catch {
+            guard targetItem.id == item.id else { return }
+            commentsError = (error as? LocalizedError)?.errorDescription ?? SteamSignIn.message(error)
         }
     }
 }

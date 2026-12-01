@@ -337,6 +337,18 @@ struct ResolvedWorkshopDependencies: Equatable, Sendable {
     var items: [UInt64: SteamWorkshopItem] = [:]
 }
 
+enum WorkshopIDLookupResult: Equatable, Sendable {
+    case found(SteamWorkshopItem)
+    case wrongApp(appID: UInt32, title: String)
+    case notFound
+}
+
+private struct PublicWorkshopMetadata: Sendable {
+    var previewURL: String = ""
+    var creator: UInt64 = 0
+    var appID: UInt32 = 0
+}
+
 @MainActor
 final class StS2WorkshopModel: ObservableObject {
     static let shared = StS2WorkshopModel()
@@ -353,12 +365,243 @@ final class StS2WorkshopModel: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var jobs: [UInt64: Job] = [:]
     @Published private(set) var changing = Set<UInt64>()
+    @Published private(set) var previewURLCache: [UInt64: String] = [:]
     @Published var error: String?
+
+    private static let previewCacheDefaultsKey = "sts2mono.workshop.previewURLCache"
+    private static let workshopURLIDRegex = try? NSRegularExpression(
+        pattern: #"(?:[?&]id=|filedetails/comments/|steam-workshop-)(\d{6,14})"#,
+        options: [.caseInsensitive]
+    )
 
     private var queue: [SteamWorkshopItem] = []
     private var worker: Task<Void, Never>?
     private var current: UInt64?
+    private var attemptedPreviewIDs = Set<UInt64>()
+    private var inFlightPreviewIDs = Set<UInt64>()
     private var steam: StS2SteamAccount { StS2SteamAccount.shared }
+
+    private init() {
+        if let stored = UserDefaults.standard.dictionary(forKey: Self.previewCacheDefaultsKey) as? [String: String] {
+            var map: [UInt64: String] = [:]
+            for (k, v) in stored {
+                if let id = UInt64(k), !v.isEmpty {
+                    map[id] = Self.normalizeHTTPS(v)
+                }
+            }
+            previewURLCache = map
+        }
+    }
+
+    static func extractWorkshopIDQuery(_ raw: String) -> UInt64? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count >= 6 && trimmed.count <= 14 && trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+           let id = UInt64(trimmed), id >= 100_000 {
+            return id
+        }
+        if let regex = workshopURLIDRegex,
+           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let range = Range(match.range(at: 1), in: trimmed),
+           let id = UInt64(trimmed[range]), id >= 100_000 {
+            return id
+        }
+        return nil
+    }
+
+    private nonisolated static func normalizeHTTPS(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("http://") {
+            return "https://" + trimmed.dropFirst("http://".count)
+        }
+        return trimmed
+    }
+
+    func previewURL(for id: UInt64) -> URL? {
+        if let live = cachedItem(id: id)?.normalizedPreviewURL {
+            return live
+        }
+        if let cached = previewURLCache[id], !cached.isEmpty {
+            return URL(string: Self.normalizeHTTPS(cached))
+        }
+        return nil
+    }
+
+    func recordPreviewURLs(_ items: [SteamWorkshopItem]) {
+        var changed = false
+        for item in items where item.id != 0 {
+            let normalized = Self.normalizeHTTPS(item.previewURL)
+            guard !normalized.isEmpty else { continue }
+            if previewURLCache[item.id] != normalized {
+                previewURLCache[item.id] = normalized
+                changed = true
+            }
+        }
+        if changed {
+            persistPreviewURLCache()
+        }
+    }
+
+    private func persistPreviewURLCache() {
+        var out: [String: String] = [:]
+        out.reserveCapacity(min(previewURLCache.count, 500))
+        for (id, url) in previewURLCache.prefix(500) {
+            out[String(id)] = url
+        }
+        UserDefaults.standard.set(out, forKey: Self.previewCacheDefaultsKey)
+    }
+
+    func resetPreviewFetchAttempts() {
+        attemptedPreviewIDs.removeAll()
+    }
+
+    func ensurePreviewURLs(for ids: [UInt64]) async {
+        let missing = Array(Set(ids)).filter { id in
+            id != 0
+                && previewURL(for: id) == nil
+                && !attemptedPreviewIDs.contains(id)
+                && !inFlightPreviewIDs.contains(id)
+        }
+        guard !missing.isEmpty else { return }
+        for id in missing { inFlightPreviewIDs.insert(id) }
+        defer {
+            for id in missing { inFlightPreviewIDs.remove(id) }
+        }
+
+        if steam.workshopReady {
+            if let fetched = try? await details(ids: missing, full: false) {
+                for item in fetched where item.previewURL.isEmpty {
+                    attemptedPreviewIDs.insert(item.id)
+                }
+            }
+        }
+
+        let stillMissing = missing.filter { previewURL(for: $0) == nil && !attemptedPreviewIDs.contains($0) }
+        guard !stillMissing.isEmpty else { return }
+
+        let meta = await Self.fetchPublicPublishedFileMetadata(ids: stillMissing)
+        var changed = false
+        for (id, info) in meta {
+            let normalized = Self.normalizeHTTPS(info.previewURL)
+            if normalized.isEmpty {
+                attemptedPreviewIDs.insert(id)
+                continue
+            }
+            if previewURLCache[id] != normalized {
+                previewURLCache[id] = normalized
+                changed = true
+            }
+        }
+        if changed {
+            persistPreviewURLCache()
+        }
+    }
+
+    func lookupByID(_ id: UInt64) async throws -> WorkshopIDLookupResult {
+        let response = try await steam.workshopCall(.workshopGetDetails) { _ in
+            SteamWorkshopRequests.details(appID: StS2Workshop.appID, ids: [id], full: true)
+        }
+        try Self.check(response.eresult)
+        let result = try SteamWorkshopRequests.page(response.body, itemsField: 1, totalField: nil)
+        guard let found = result.items.first(where: { $0.id == id }), found.result == 1 else {
+            return .notFound
+        }
+        if found.appID != 0 && found.appID != StS2Workshop.appID {
+            return .wrongApp(appID: found.appID, title: found.title)
+        }
+        recordPreviewURLs([found])
+        return .found(found)
+    }
+
+    func fetchComments(for item: SteamWorkshopItem, start: Int = 0, count: Int = 15) async throws -> SteamWorkshopCommentPage {
+        var creator = item.creator
+        if creator == 0 {
+            creator = cachedItem(id: item.id)?.creator ?? 0
+        }
+        if creator == 0 {
+            let meta = await Self.fetchPublicPublishedFileMetadata(ids: [item.id])
+            creator = meta[item.id]?.creator ?? 0
+        }
+
+        let clampedStart = max(0, start)
+        let clampedCount = max(1, min(count, 50))
+        if creator != 0,
+           let renderURL = URL(string: "https://steamcommunity.com/comment/PublishedFile_Public/render/\(creator)/\(item.id)/?start=\(clampedStart)&count=\(clampedCount)") {
+            var request = URLRequest(url: renderURL)
+            request.timeoutInterval = 15
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+            request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+            request.setValue("application/json, text/javascript, */*; q=0.01", forHTTPHeaderField: "Accept")
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let status = (response as? HTTPURLResponse)?.statusCode,
+               (200...299).contains(status),
+               let parsed = SteamWorkshopCommentsParser.parseRenderResponse(data) {
+                return parsed
+            }
+        }
+
+        if clampedStart == 0, let fallbackURL = item.commentsURL {
+            var request = URLRequest(url: fallbackURL)
+            request.timeoutInterval = 15
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+            request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) {
+                let html = String(decoding: data, as: UTF8.self)
+                if html.contains("commentthread_comment") || html.contains("commentthread_area") {
+                    return SteamWorkshopCommentsParser.parseFullPageHTML(html)
+                }
+            }
+        }
+
+        throw StS2Workshop.Failure("暂时无法直连 Steam 社区评论区（网络受限或超时），请稍后重试或在 Safari 中查看。")
+    }
+
+    private nonisolated static func fetchPublicPublishedFileMetadata(ids: [UInt64]) async -> [UInt64: PublicWorkshopMetadata] {
+        guard !ids.isEmpty,
+              let url = URL(string: "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/") else {
+            return [:]
+        }
+        var results: [UInt64: PublicWorkshopMetadata] = [:]
+        for start in stride(from: 0, to: ids.count, by: 50) {
+            if Task.isCancelled { break }
+            let batch = Array(ids[start...].prefix(50))
+            var parts = ["itemcount=\(batch.count)"]
+            for (index, id) in batch.enumerated() {
+                parts.append("publishedfileids%5B\(index)%5D=\(id)")
+            }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 12
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data(parts.joined(separator: "&").utf8)
+
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let status = (response as? HTTPURLResponse)?.statusCode,
+                  (200...299).contains(status),
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let resp = root["response"] as? [String: Any],
+                  let list = resp["publishedfiledetails"] as? [[String: Any]] else {
+                continue
+            }
+
+            for entry in list {
+                let idStr = entry["publishedfileid"] as? String ?? ""
+                let id = UInt64(idStr) ?? (entry["publishedfileid"] as? NSNumber)?.uint64Value ?? 0
+                guard id != 0 else { continue }
+                let preview = entry["preview_url"] as? String ?? ""
+                let creatorStr = entry["creator"] as? String ?? ""
+                let creator = UInt64(creatorStr) ?? (entry["creator"] as? NSNumber)?.uint64Value ?? 0
+                let appID = (entry["consumer_app_id"] as? NSNumber)?.uint32Value ?? 0
+                results[id] = PublicWorkshopMetadata(
+                    previewURL: normalizeHTTPS(preview),
+                    creator: creator,
+                    appID: appID
+                )
+            }
+        }
+        return results
+    }
 
     func clearState() {
         stopAll()
@@ -498,6 +741,7 @@ final class StS2WorkshopModel: ObservableObject {
             }
             guard steam.workshopSteamApps == location else { return }
             subscribed = items
+            recordPreviewURLs(items)
             let subscribedIDs = Set(items.map(\.id))
             let others = record.installed.keys.filter { !subscribedIDs.contains($0) }.sorted()
             if others.isEmpty {
@@ -507,6 +751,7 @@ final class StS2WorkshopModel: ObservableObject {
                     SteamWorkshopRequests.details(appID: StS2Workshop.appID, ids: Array(others))
                 }
                 let found = (try? SteamWorkshopRequests.page(response.body, itemsField: 1, totalField: nil).items) ?? []
+                recordPreviewURLs(found)
                 unsubscribedInstalled = others.map { id in
                     found.first(where: { $0.id == id }) ?? SteamWorkshopItem(id: id, appID: StS2Workshop.appID, title: "工坊模组 \(id)")
                 }
@@ -522,7 +767,9 @@ final class StS2WorkshopModel: ObservableObject {
             SteamWorkshopRequests.query(appID: StS2Workshop.appID, order: order, text: text, page: page)
         }
         try Self.check(response.eresult)
-        return try SteamWorkshopRequests.page(response.body, itemsField: 2)
+        let result = try SteamWorkshopRequests.page(response.body, itemsField: 2)
+        recordPreviewURLs(result.items)
+        return result
     }
 
     func details(ids: [UInt64], full: Bool = false) async throws -> [SteamWorkshopItem] {
@@ -537,6 +784,7 @@ final class StS2WorkshopModel: ObservableObject {
             let result = try SteamWorkshopRequests.page(response.body, itemsField: 1, totalField: nil)
             items += result.items.filter { $0.result == 1 && !$0.banned && $0.appID == StS2Workshop.appID && batch.contains($0.id) }
         }
+        recordPreviewURLs(items)
         return items
     }
 
@@ -549,6 +797,7 @@ final class StS2WorkshopModel: ObservableObject {
                 SteamWorkshopRequests.subscription(itemID: item.id, appID: StS2Workshop.appID)
             }
             try Self.check(response.eresult)
+            recordPreviewURLs([item])
             if !isSubscribed(item) {
                 var list = subscribed ?? []
                 list.insert(item, at: 0)
@@ -757,6 +1006,7 @@ struct DiscoveredMod: Identifiable, Hashable {
     var isWorkshop: Bool
     var workshopID: UInt64?
     var folderPath: String
+    var localIconPath: String?
 
     var isRecognizedWorkshop: Bool { isWorkshop || workshopID != nil }
 }
@@ -897,6 +1147,59 @@ final class StS2ModManagerModel: ObservableObject {
         return nil
     }
 
+    private static let allowedIconExtensions: Set<String> = ["png", "jpg", "jpeg", "webp"]
+    private static let maxIconBytes = 4 * 1024 * 1024
+
+    private static func validImagePath(_ candidate: URL, under root: URL) -> String? {
+        let rootPath = root.standardizedFileURL.path
+        let resolved = candidate.standardizedFileURL
+        guard resolved.path.hasPrefix(rootPath + "/") else { return nil }
+        guard allowedIconExtensions.contains(resolved.pathExtension.lowercased()) else { return nil }
+        guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize, size > 0, size <= maxIconBytes else {
+            return nil
+        }
+        return resolved.path
+    }
+
+    private static func findLocalIcon(in folder: URL, items: [URL], manifest: [String: Any], modID: String) -> String? {
+        let manifestKeys = ["icon", "preview", "preview_image", "image", "thumbnail", "cover", "banner", "logo"]
+        for key in manifestKeys {
+            if let rel = manifest[key] as? String {
+                let cleaned = rel.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty && !cleaned.contains("://") {
+                    let candidate = folder.appendingPathComponent(cleaned)
+                    if let path = validImagePath(candidate, under: folder) {
+                        return path
+                    }
+                }
+            }
+        }
+
+        let imageFiles = items.filter { allowedIconExtensions.contains($0.pathExtension.lowercased()) }
+        guard !imageFiles.isEmpty else { return nil }
+
+        let preferredStems = [
+            "preview", "icon", "cover", "thumbnail", "thumb",
+            "banner", "logo", "mod_icon", "modicon", "mod_preview",
+            modID.lowercased()
+        ]
+        for stem in preferredStems {
+            if let hit = imageFiles.first(where: {
+                $0.deletingPathExtension().lastPathComponent.lowercased() == stem
+            }), let path = validImagePath(hit, under: folder) {
+                return path
+            }
+        }
+        for hit in imageFiles.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            if let path = validImagePath(hit, under: folder) {
+                return path
+            }
+        }
+        return nil
+    }
+
     private func scanModsOnDisk() -> [DiscoveredMod] {
         let fm = FileManager.default
         let root = StS2Workshop.modsDir
@@ -931,6 +1234,7 @@ final class StS2ModManagerModel: ObservableObject {
                         let finalIsWorkshop = detectedWorkshop || finalWorkshopID != nil
                         let hasDll = (json["has_dll"] as? Bool) ?? dirHasDll
                         let hasPck = (json["has_pck"] as? Bool) ?? dirHasPck
+                        let localIcon = Self.findLocalIcon(in: resolved, items: items, manifest: json, modID: id)
                         found.append(DiscoveredMod(
                             id: id,
                             name: (json["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id,
@@ -942,7 +1246,8 @@ final class StS2ModManagerModel: ObservableObject {
                             hasPck: hasPck,
                             isWorkshop: finalIsWorkshop,
                             workshopID: finalWorkshopID,
-                            folderPath: resolved.path
+                            folderPath: resolved.path,
+                            localIconPath: localIcon
                         ))
                     }
                 }
