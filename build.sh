@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds StS2Mono.dylib (Mono runtime + AOT-compiled CoreLib + bridge) for iOS
-# arm64 and collects the matching base class library. Needs macOS with Xcode.
+# Builds StS2Mono.dylib (Mono runtime + AOT-compiled CoreLib + bridge + SwiftUI Steam Workshop/Mod Manager)
+# for iOS arm64 and collects the matching base class library. Needs macOS with Xcode.
 # No game files are involved.
 #
 # Inputs (environment):
@@ -15,7 +15,7 @@ set -euo pipefail
 
 NET_VERSION="${NET_VERSION:-9.0.22}"
 BRIDGE_VERSION="${BRIDGE_VERSION:-dev}"
-MIN_IOS="14.0"
+MIN_IOS="16.0"
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 WORK="$ROOT/work/bridge"
@@ -27,6 +27,7 @@ mkdir -p "$WORK" "$OUT/dotnet"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 CC="$(xcrun --sdk iphoneos -f clang)"
+SWIFTC="$(xcrun --sdk iphoneos -f swiftc)"
 CFLAGS=(-isysroot "$SDK" -arch arm64 -miphoneos-version-min="$MIN_IOS")
 
 fetch() {
@@ -83,15 +84,46 @@ done | sed 's/^_//' | grep -E '^(SystemNative_|CompressionNative_|Brotli|AppleCr
 echo "$(wc -l < "$WORK/native_syms.txt") native functions"
 echo "::endgroup::"
 
+echo "::group::compile SwiftUI Steam Workshop & Mod Manager"
+WORKSHOP_C_OBJS=()
+for csrc in "$ROOT/src/workshop/SwiftSteam/chunk_zip.c" \
+            "$ROOT/src/workshop/SwiftSteam/lzma_shim.c" \
+            "$ROOT/src/workshop/SwiftSteam/zstd_edu.c"; do
+    base="$(basename "$csrc" .c)"
+    obj="$WORK/workshop_${base}.o"
+    "$CC" "${CFLAGS[@]}" -O2 -I "$ROOT/src/workshop/SwiftSteam" -c "$csrc" -o "$obj"
+    WORKSHOP_C_OBJS+=("$obj")
+done
+
+SWIFT_FILES=()
+while IFS= read -r f; do
+    SWIFT_FILES+=("$f")
+done < <(find "$ROOT/src/workshop" -name '*.swift' | LC_ALL=C sort)
+echo "Compiling ${#SWIFT_FILES[@]} Swift files for StS2Workshop..."
+"$SWIFTC" \
+    -sdk "$SDK" \
+    -target "arm64-apple-ios${MIN_IOS}" \
+    -swift-version 5 \
+    -O \
+    -parse-as-library \
+    -module-name StS2Workshop \
+    -import-objc-header "$ROOT/src/workshop/StS2Workshop-Bridging-Header.h" \
+    -I "$ROOT/src/workshop/SwiftSteam" \
+    -emit-object \
+    -o "$WORK/workshop_swift.o" \
+    "${SWIFT_FILES[@]}"
+echo "::endgroup::"
+
 echo "::group::compile and link"
 "$CC" "${CFLAGS[@]}" -fobjc-arc -O2 -Wall -I "$NATIVE/include/mono-2.0" \
     -DBRIDGE_VERSION="\"$BRIDGE_VERSION\"" -DRUNTIME_VERSION="\"$NET_VERSION+sts2mono\"" \
     -c "$ROOT/src/bridge.m" -o "$WORK/bridge.o"
 "$CC" "${CFLAGS[@]}" -O2 -c "$WORK/native_syms.c" -o "$WORK/native_syms.o"
 
-SWIFT_TOOLCHAIN_LIB="$(dirname "$(xcrun --sdk iphoneos -f swiftc)")/../lib/swift/iphoneos"
+SWIFT_TOOLCHAIN_LIB="$(dirname "$SWIFTC")/../lib/swift/iphoneos"
 "$CC" "${CFLAGS[@]}" -dynamiclib -o "$OUT/StS2Mono.dylib" -install_name @rpath/StS2Mono.dylib \
     "$WORK/bridge.o" "$WORK/native_syms.o" "$WORK/aot-out/System.Private.CoreLib.o" \
+    "$WORK/workshop_swift.o" "${WORKSHOP_C_OBJS[@]}" \
     "$MONO_LIB/libmonosgen-2.0.a" \
     "$MONO_LIB/libmono-component-marshal-ilgen-static.a" \
     "$MONO_LIB/libmono-component-hot_reload-stub-static.a" \
@@ -100,15 +132,16 @@ SWIFT_TOOLCHAIN_LIB="$(dirname "$(xcrun --sdk iphoneos -f swiftc)")/../lib/swift
     "${NATIVE_LIBS[@]}" \
     -L "$SDK/usr/lib/swift" -L "$SWIFT_TOOLCHAIN_LIB" -Wl,-rpath,/usr/lib/swift \
     -framework Foundation -framework Security -framework CryptoKit -framework UIKit \
-    -lc++ -lz -liconv
+    -framework SwiftUI -framework Combine -framework CoreImage -framework WebKit -framework Compression \
+    -lc++ -lz -llzma -liconv
 codesign --force --sign - "$OUT/StS2Mono.dylib"
 echo "::endgroup::"
 
 echo "::group::check the result"
 otool -L "$OUT/StS2Mono.dylib"
-EXPORTS="$(nm -gU "$OUT/StS2Mono.dylib" | grep -E ' _(coreclr_initialize|coreclr_create_delegate|mono_aot_module_System_Private_CoreLib_info|mono_interp_redirect_method)$')"
+EXPORTS="$(nm -gU "$OUT/StS2Mono.dylib" | grep -E ' _(coreclr_initialize|coreclr_create_delegate|mono_aot_module_System_Private_CoreLib_info|mono_interp_redirect_method|sts2mono_open_workshop_ui|sts2mono_sync_workshop_mods)$')"
 echo "$EXPORTS"
-[ "$(echo "$EXPORTS" | wc -l)" -eq 4 ] || { echo "missing exports" >&2; exit 1; }
+[ "$(echo "$EXPORTS" | wc -l)" -eq 6 ] || { echo "missing exports" >&2; exit 1; }
 echo "::endgroup::"
 
 # The managed side must be this exact CoreLib: the AOT image is tied to it.

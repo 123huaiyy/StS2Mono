@@ -53,6 +53,10 @@ extern void *mono_aot_module_System_Private_CoreLib_info;
 // another. StS2Mono.Harmony.dll applies Harmony patches with it.
 extern int mono_interp_redirect_method(void *from, void *to);
 
+// Compiled from src/workshop/ (SwiftUI Steam Workshop & Mod Manager).
+extern int sts2mono_open_workshop_ui(int initialTab);
+extern int sts2mono_sync_workshop_mods(void);
+
 // Mono internals (mono/metadata/threads.c): the finalizer thread prints every
 // thread's managed stack to stdout ("Full thread dump").
 extern void mono_threads_request_thread_dump(void);
@@ -85,6 +89,11 @@ static void blog(const char *fmt, ...) {
     fputc('\n', log_file);
     fflush(log_file);
     pthread_mutex_unlock(&log_lock);
+}
+
+void sts2mono_bridge_log(const char *message) {
+    if (message)
+        blog("%s", message);
 }
 
 static void mono_log(const char *domain, const char *level, const char *message, mono_bool fatal, void *user_data) {
@@ -431,9 +440,15 @@ static int sym_cmp(const void *key, const void *elem) {
 static const void *pinvoke_override(const char *libraryName, const char *entrypointName) {
     if (!libraryName || !entrypointName)
         return NULL;
-    // StS2Mono.Harmony imports it from libcoreclr, which is where desktop Mono has it.
+    // StS2Mono.Harmony & StS2Mono.GameFixes import bridge helpers from libcoreclr.
     if (!strcmp(libraryName, "libcoreclr") && !strcmp(entrypointName, "mono_interp_redirect_method"))
         return (const void *)mono_interp_redirect_method;
+    if ((!strcmp(libraryName, "libcoreclr") || !strcmp(libraryName, "__Internal"))
+        && !strcmp(entrypointName, "sts2mono_open_workshop_ui"))
+        return (const void *)sts2mono_open_workshop_ui;
+    if ((!strcmp(libraryName, "libcoreclr") || !strcmp(libraryName, "__Internal"))
+        && !strcmp(entrypointName, "sts2mono_sync_workshop_mods"))
+        return (const void *)sts2mono_sync_workshop_mods;
     if (!strcmp(libraryName, "libSystem.Native") ||
         !strcmp(libraryName, "libSystem.IO.Compression.Native") ||
         !strcmp(libraryName, "libSystem.Security.Cryptography.Native.Apple")) {
@@ -596,6 +611,7 @@ static void bridge_load(void) {
             else if (![fm createSymbolicLinkAtPath:appMods withDestinationPath:mods error:&err])
                 blog("could not link %s: %s", appMods.UTF8String, err.localizedDescription.UTF8String);
         }
+        sts2mono_sync_workshop_mods();
         NSArray<NSString *> *modEntries = [fm contentsOfDirectoryAtPath:mods error:nil];
         blog("mods folder %s has %lu entries: %s", mods.UTF8String, (unsigned long)modEntries.count,
              [modEntries componentsJoinedByString:@", "].UTF8String);
