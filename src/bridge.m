@@ -14,6 +14,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <arpa/inet.h>
 #include <execinfo.h>
 #include <fcntl.h>
@@ -660,6 +661,86 @@ int coreclr_create_delegate(void *hostHandle, unsigned int domainId,
     return rc;
 }
 
+static void sync_bundled_dotnet_if_needed(NSFileManager *fm, NSString *dotnet, const char *dylib_path) {
+    if ([fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@"MANUAL_DOTNET"]]) {
+        blog("MANUAL_DOTNET flag present; skipping bundled dotnet sync");
+        return;
+    }
+
+    NSString *bundledDir = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"StS2MonoDotnet"];
+    if (![fm fileExistsAtPath:[bundledDir stringByAppendingPathComponent:@"sts2.dll"]] && dylib_path) {
+        NSString *frameworksDir = [@(dylib_path) stringByDeletingLastPathComponent];
+        NSString *appDir = [frameworksDir stringByDeletingLastPathComponent];
+        NSString *fallback = [appDir stringByAppendingPathComponent:@"StS2MonoDotnet"];
+        if ([fm fileExistsAtPath:[fallback stringByAppendingPathComponent:@"sts2.dll"]])
+            bundledDir = fallback;
+    }
+
+    if (![fm fileExistsAtPath:[bundledDir stringByAppendingPathComponent:@"sts2.dll"]]
+        || ![fm fileExistsAtPath:[bundledDir stringByAppendingPathComponent:@"System.Private.CoreLib.dll"]]) {
+        return;
+    }
+
+    NSString *bundledFpPath = [bundledDir stringByAppendingPathComponent:@".bundle_fingerprint"];
+    NSString *installedFpPath = [dotnet stringByAppendingPathComponent:@".bundle_fingerprint"];
+    NSString *bundledFp = [[NSString stringWithContentsOfFile:bundledFpPath encoding:NSUTF8StringEncoding error:nil]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *installedFp = [[NSString stringWithContentsOfFile:installedFpPath encoding:NSUTF8StringEncoding error:nil]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+
+    BOOL haveGame = [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@"sts2.dll"]];
+    BOOL haveCoreLib = [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@"System.Private.CoreLib.dll"]];
+    if (haveGame && haveCoreLib && bundledFp.length > 0 && [bundledFp isEqualToString:installedFp]) {
+        blog("bundled dotnet up to date (%s)", bundledFp.UTF8String);
+        return;
+    }
+
+    NSError *err = nil;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:bundledDir error:&err];
+    if (!items) {
+        blog("could not list bundled dotnet at %s: %s", bundledDir.UTF8String,
+             err ? err.localizedDescription.UTF8String : "unknown");
+        return;
+    }
+
+    unsigned long copied = 0;
+    BOOL ok = YES;
+    for (NSString *name in items) {
+        if ([name isEqualToString:@".bundle_fingerprint"] || [name hasPrefix:@"."])
+            continue;
+        NSString *src = [bundledDir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:src isDirectory:&isDir] || isDir)
+            continue;
+        NSString *dst = [dotnet stringByAppendingPathComponent:name];
+        NSString *tmp = [dst stringByAppendingString:@".tmp"];
+        [fm removeItemAtPath:tmp error:nil];
+        err = nil;
+        if (![fm copyItemAtPath:src toPath:tmp error:&err]) {
+            blog("bundled dotnet copy failed for %s: %s", name.UTF8String,
+                 err ? err.localizedDescription.UTF8String : "unknown");
+            ok = NO;
+            continue;
+        }
+        if (rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation) != 0) {
+            blog("bundled dotnet rename failed for %s: errno=%d", name.UTF8String, errno);
+            [fm removeItemAtPath:tmp error:nil];
+            ok = NO;
+            continue;
+        }
+        copied++;
+    }
+
+    if (ok && bundledFp.length > 0) {
+        NSString *fpTmp = [installedFpPath stringByAppendingString:@".tmp"];
+        [fm removeItemAtPath:fpTmp error:nil];
+        if ([bundledFp writeToFile:fpTmp atomically:NO encoding:NSUTF8StringEncoding error:nil])
+            rename(fpTmp.fileSystemRepresentation, installedFpPath.fileSystemRepresentation);
+    }
+    blog("synced %lu bundled dotnet files from %s (ok=%d, fp=%s)",
+         copied, bundledDir.UTF8String, ok ? 1 : 0, bundledFp ? bundledFp.UTF8String : "none");
+}
+
 __attribute__((constructor))
 static void bridge_load(void) {
     @autoreleasepool {
@@ -715,6 +796,9 @@ static void bridge_load(void) {
         [fm removeItemAtPath:probe error:nil];
 
         BOOL disabled = [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@"DISABLE"]];
+        if (!disabled)
+            sync_bundled_dotnet_if_needed(fm, dotnet, info.dli_fname);
+
         BOOL haveGame = [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@"sts2.dll"]];
         BOOL haveCoreLib = [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@"System.Private.CoreLib.dll"]];
         if (disabled || !haveGame || !haveCoreLib) {

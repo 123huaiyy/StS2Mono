@@ -21,6 +21,14 @@ VERSION = "0.114.0"
 BUNDLE_ID = "cv.o.sts2.v0114"
 ALLOWED_LEGACY_IDS = {"cv.o.sts2.v0111", "cv.o.sts2.v0113", "cv.o.sts2.v0114"}
 MONO_PUBLISH_MANIFEST = ".godot/mono/publish/arm64/.dotnet-publish-manifest"
+DYLIB_INSTALL_NAME = "@rpath/StS2Mono.dylib"
+BUNDLED_DOTNET_DIR = "StS2MonoDotnet"
+MH_MAGIC_64 = 0xFEEDFACF
+LC_LOAD_DYLIB = 0x0C
+LC_SEGMENT_64 = 0x19
+LC_CODE_SIGNATURE = 0x1D
+LC_LOAD_WEAK_DYLIB = 0x80000018
+LC_REEXPORT_DYLIB = 0x8000001F
 
 
 def uint(data, offset):
@@ -313,6 +321,170 @@ def pack_dotnet(previous_dotnet, mono, game_assembly, game_fixes, out, extra_ass
             result.write(path, name)
 
 
+def inject_load_dylib(macho_bytes, install_name=DYLIB_INSTALL_NAME):
+    """Append an LC_LOAD_DYLIB command into a 64-bit little-endian Mach-O header's zero padding."""
+    if len(macho_bytes) < 32:
+        raise ValueError("Mach-O binary too small")
+    buf = bytearray(macho_bytes)
+    magic, _cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<8I", buf, 0)
+    if magic != MH_MAGIC_64:
+        raise ValueError(f"unsupported Mach-O magic: {magic:#x} (expected 64-bit little-endian)")
+
+    off = 32
+    header_end = 32 + sizeofcmds
+    if header_end > len(buf):
+        raise ValueError("Mach-O load commands extend past EOF")
+
+    min_sec_off = len(buf)
+    for _ in range(ncmds):
+        if off + 8 > header_end:
+            raise ValueError("truncated Mach-O load command")
+        cmd, cmdsize = struct.unpack_from("<2I", buf, off)
+        if cmdsize < 8 or off + cmdsize > header_end:
+            raise ValueError(f"invalid Mach-O load command size {cmdsize} at {off:#x}")
+        if cmd == LC_SEGMENT_64:
+            segname = bytes(buf[off + 8:off + 24]).rstrip(b"\0")
+            nsects = struct.unpack_from("<I", buf, off + 64)[0]
+            if segname == b"__TEXT":
+                soff = off + 72
+                for _ in range(nsects):
+                    sec_off = struct.unpack_from("<I", buf, soff + 48)[0]
+                    if 0 < sec_off < min_sec_off:
+                        min_sec_off = sec_off
+                    soff += 80
+        elif cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB):
+            str_off = struct.unpack_from("<I", buf, off + 8)[0]
+            existing = bytes(buf[off + str_off:off + cmdsize]).split(b"\0", 1)[0].decode("utf-8", "replace")
+            if existing == install_name:
+                return bytes(buf)
+        elif cmd == LC_CODE_SIGNATURE:
+            raise ValueError("cannot inject LC_LOAD_DYLIB into a pre-signed Mach-O without stripping LC_CODE_SIGNATURE first")
+        off += cmdsize
+
+    name_bytes = install_name.encode("utf-8") + b"\x00"
+    cmdsize = (24 + len(name_bytes) + 7) & ~7
+    if header_end + cmdsize > min_sec_off:
+        raise ValueError(
+            f"insufficient Mach-O header padding: need {cmdsize} bytes, only {min_sec_off - header_end} available"
+        )
+    if any(buf[header_end:header_end + cmdsize]):
+        raise ValueError("non-zero bytes found in Mach-O header padding area")
+
+    dylib_cmd = struct.pack("<6I", LC_LOAD_DYLIB, cmdsize, 24, 2, 0x00010000, 0x00010000) + name_bytes
+    dylib_cmd = dylib_cmd.ljust(cmdsize, b"\x00")
+    buf[header_end:header_end + cmdsize] = dylib_cmd
+    struct.pack_into("<2I", buf, 16, ncmds + 1, sizeofcmds + cmdsize)
+    return bytes(buf)
+
+
+def list_load_dylibs(macho_bytes):
+    """Return all LC_LOAD_DYLIB / LC_LOAD_WEAK_DYLIB / LC_REEXPORT_DYLIB install names in a 64-bit Mach-O."""
+    magic, _cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<8I", macho_bytes, 0)
+    if magic != MH_MAGIC_64:
+        raise ValueError(f"unsupported Mach-O magic: {magic:#x}")
+    off = 32
+    header_end = 32 + sizeofcmds
+    names = []
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<2I", macho_bytes, off)
+        if cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB):
+            str_off = struct.unpack_from("<I", macho_bytes, off + 8)[0]
+            names.append(macho_bytes[off + str_off:off + cmdsize].split(b"\0", 1)[0].decode("utf-8", "replace"))
+        off += cmdsize
+    return names
+
+
+def make_unix_zip_info(filename, mode=0o100644, compress_type=zipfile.ZIP_DEFLATED, date_time=(2026, 4, 1, 0, 0, 0)):
+    zi = zipfile.ZipInfo(filename=filename, date_time=date_time)
+    zi.compress_type = compress_type
+    zi.create_system = 3
+    zi.external_attr = (mode & 0xFFFF) << 16
+    return zi
+
+
+def pack_all_in_one(base_ipa, dylib_path, dotnet_zip, out_ipa, version=VERSION):
+    """Create a self-contained single-IPA build with StS2Mono.dylib injected and dotnet/ bundled inside the app."""
+    dylib_bytes = Path(dylib_path).read_bytes()
+    dotnet_files = {}
+    with zipfile.ZipFile(dotnet_zip) as dz:
+        for entry in dz.infolist():
+            if entry.is_dir():
+                continue
+            rel = entry.filename
+            if rel.startswith("dotnet/"):
+                rel = rel[len("dotnet/"):]
+            if not rel or "/" in rel or rel.endswith(".pdb"):
+                continue
+            dotnet_files[rel] = dz.read(entry)
+    for required in ("sts2.dll", "System.Private.CoreLib.dll", "GodotSharp.dll"):
+        if required not in dotnet_files:
+            raise ValueError(f"dotnet zip missing required assembly: {required}")
+
+    fp = hashlib.sha256()
+    fp.update(version.encode("utf-8"))
+    fp.update(hashlib.sha256(dylib_bytes).digest())
+    for name in sorted(dotnet_files):
+        fp.update(name.encode("utf-8") + b"\0")
+        fp.update(hashlib.sha256(dotnet_files[name]).digest())
+    fingerprint = f"v{version}-{fp.hexdigest()[:16]}\n".encode("utf-8")
+
+    dylib_entry_name = APP + "Frameworks/StS2Mono.dylib"
+    bundled_prefix = APP + BUNDLED_DOTNET_DIR + "/"
+    exe_name = APP + "sts2"
+    pck_name = APP + "sts2.pck"
+
+    with zipfile.ZipFile(base_ipa) as src, zipfile.ZipFile(out_ipa, "x") as dst:
+        entries = src.infolist()
+        pck_entries = [e for e in entries if e.filename == pck_name]
+        if len(pck_entries) != 1:
+            raise ValueError(f"expected exactly one {pck_name} entry, found {len(pck_entries)}")
+        non_pck = [
+            e for e in entries
+            if e.filename != pck_name
+            and e.filename != dylib_entry_name
+            and not e.filename.startswith(bundled_prefix)
+        ]
+
+        has_frameworks_dir = any(e.filename == APP + "Frameworks/" for e in non_pck)
+        if not has_frameworks_dir:
+            fw_dir = make_unix_zip_info(APP + "Frameworks/", mode=0o040755, compress_type=zipfile.ZIP_STORED)
+            fw_dir.external_attr |= 0x10
+            dst.writestr(fw_dir, b"")
+
+        for entry in non_pck:
+            zi = clone_zip_info(entry)
+            if entry.filename == exe_name:
+                patched_exe = inject_load_dylib(src.read(entry), DYLIB_INSTALL_NAME)
+                dst.writestr(zi, patched_exe)
+            else:
+                with src.open(entry) as s, dst.open(zi, "w") as d:
+                    shutil.copyfileobj(s, d, 1024 * 1024)
+
+        # Write StS2Mono.dylib and bundled dotnet/ BEFORE >2 GiB sts2.pck so every Mach-O & DLL
+        # stays at standard ZIP 2.0 offsets (<2 GiB) for all iOS signers & installers.
+        dst.writestr(make_unix_zip_info(dylib_entry_name, mode=0o100755, compress_type=zipfile.ZIP_DEFLATED), dylib_bytes)
+
+        dn_dir = make_unix_zip_info(bundled_prefix, mode=0o040755, compress_type=zipfile.ZIP_STORED)
+        dn_dir.external_attr |= 0x10
+        dst.writestr(dn_dir, b"")
+        for name in sorted(dotnet_files):
+            dst.writestr(
+                make_unix_zip_info(bundled_prefix + name, mode=0o100644, compress_type=zipfile.ZIP_DEFLATED),
+                dotnet_files[name],
+            )
+        dst.writestr(
+            make_unix_zip_info(bundled_prefix + ".bundle_fingerprint", mode=0o100644, compress_type=zipfile.ZIP_DEFLATED),
+            fingerprint,
+        )
+
+        pck_entry = pck_entries[0]
+        pck_zi = clone_zip_info(pck_entry)
+        with src.open(pck_entry) as s, dst.open(pck_zi, "w", force_zip64=True) as d:
+            shutil.copyfileobj(s, d, 4 * 1024 * 1024)
+
+    return fingerprint.decode("utf-8").strip()
+
+
 def resolve_astc_map(pck_path, cache_dir, godot_bin=None, workers=None):
     import transcode_astc
 
@@ -339,21 +511,49 @@ def resolve_astc_map(pck_path, cache_dir, godot_bin=None, workers=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--assemble-all-in-one", action="store_true",
+                        help="Fast mode: combine an existing base IPA + StS2Mono.dylib + dotnet.zip into a single All-in-One IPA")
+    parser.add_argument("--base-ipa", type=Path, default=None)
+    parser.add_argument("--dylib", type=Path, default=None)
+    parser.add_argument("--dotnet-zip", type=Path, default=None)
+    parser.add_argument("--out-ipa", type=Path, default=None)
+    parser.add_argument("--all-in-one", action="store_true",
+                        help="Also emit StS2-<version>-iOS-AllInOne.ipa alongside the standalone three-piece release")
     for arg in ("legacy-ipa", "legacy-dotnet", "mono", "game", "game-assembly", "game-fixes", "out"):
-        parser.add_argument("--" + arg, type=Path, required=True)
+        parser.add_argument("--" + arg, type=Path, required=False, default=None)
     parser.add_argument("--extra-dll", type=Path, action="append", default=[])
     parser.add_argument("--astc-cache", type=Path, default=None, help="Cache dir of iOS-native ASTC 4x4 .ctex files")
     parser.add_argument("--godot", type=Path, default=None, help="Godot 4.5.1 console binary for missing ASTC textures")
     parser.add_argument("--astc-workers", type=int, default=None)
     args = parser.parse_args()
+
+    if args.assemble_all_in_one:
+        for req in ("base_ipa", "dylib", "dotnet_zip", "out_ipa"):
+            if getattr(args, req) is None:
+                parser.error(f"--assemble-all-in-one requires --{req.replace('_', '-')}")
+        if args.out_ipa.exists():
+            parser.error(f"output already exists: {args.out_ipa}")
+        args.out_ipa.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="sts2-aio-", dir=args.out_ipa.parent) as stage:
+            staged = Path(stage) / args.out_ipa.name
+            fp = pack_all_in_one(args.base_ipa, args.dylib, args.dotnet_zip, staged)
+            staged.rename(args.out_ipa)
+        print(f"Created All-in-One IPA: {args.out_ipa} (fingerprint={fp})")
+        return
+
+    for arg in ("legacy_ipa", "legacy_dotnet", "mono", "game", "game_assembly", "game_fixes", "out"):
+        if getattr(args, arg) is None:
+            parser.error(f"--{arg.replace('_', '-')} is required")
     release_info = (args.game / "release_info.json").read_bytes()
     if json.loads(release_info)["version"] != "v" + VERSION:
         parser.error("game directory does not contain v" + VERSION)
     args.out.mkdir(parents=True, exist_ok=True)
     dotnet = f"StS2-{VERSION}-dotnet.zip"
     ipa = f"StS2-{VERSION}-iOS.ipa"
+    aio_ipa = f"StS2-{VERSION}-iOS-AllInOne.ipa"
     bridge = "StS2Mono.dylib"
-    for name in (dotnet, ipa, bridge):
+    outputs = [dotnet, ipa, bridge] + ([aio_ipa] if args.all_in_one else [])
+    for name in outputs:
         if (args.out / name).exists():
             parser.error(f"output already exists: {args.out / name}")
     astc_map = None
@@ -364,7 +564,9 @@ def main():
         pack_dotnet(args.legacy_dotnet, args.mono, args.game_assembly, args.game_fixes, folder / dotnet, args.extra_dll)
         pack_app(args.legacy_ipa, args.game, folder / ipa, release_info, astc_map=astc_map)
         shutil.copy2(args.mono / bridge, folder / bridge)
-        for name in (dotnet, bridge, ipa):
+        if args.all_in_one:
+            pack_all_in_one(folder / ipa, folder / bridge, folder / dotnet, folder / aio_ipa)
+        for name in outputs:
             (folder / name).rename(args.out / name)
 
 

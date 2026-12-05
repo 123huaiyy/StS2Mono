@@ -11,10 +11,18 @@ from pathlib import Path
 
 from package_ios import (
     APP,
+    BUNDLED_DOTNET_DIR,
+    DYLIB_INSTALL_NAME,
+    LC_LOAD_DYLIB,
+    LC_SEGMENT_64,
+    MH_MAGIC_64,
     MONO_PUBLISH_MANIFEST,
     PACK_ENTRY,
     PACK_HEADER,
     clone_zip_info,
+    inject_load_dylib,
+    list_load_dylibs,
+    pack_all_in_one,
     pack_app,
     read_pack_index,
     write_pack,
@@ -270,6 +278,81 @@ class PackageIosTest(unittest.TestCase):
             proj = out_pack.read(sz)
             self.assertIn(b"debug/settings/gdscript/always_track_call_stacks", proj)
             self.assertIn(b"application/run/flush_stdout_on_print", proj)
+
+    def test_inject_load_dylib_and_pack_all_in_one(self):
+        # Build a minimal valid 64-bit Mach-O with one __TEXT segment (1 section at offset 4096)
+        # and one existing LC_LOAD_DYLIB.
+        existing_name = b"@rpath/sts2.framework/sts2\x00"
+        existing_size = (24 + len(existing_name) + 7) & ~7
+        existing_cmd = struct.pack("<6I", LC_LOAD_DYLIB, existing_size, 24, 2, 0x00010000, 0x00010000) + existing_name
+        existing_cmd = existing_cmd.ljust(existing_size, b"\x00")
+
+        seg_size = 72 + 80
+        seg_cmd = bytearray(seg_size)
+        struct.pack_into("<2I", seg_cmd, 0, LC_SEGMENT_64, seg_size)
+        seg_cmd[8:14] = b"__TEXT"
+        struct.pack_into("<I", seg_cmd, 64, 1)  # nsects = 1
+        struct.pack_into("<I", seg_cmd, 72 + 48, 4096)  # section offset = 4096
+
+        sizeofcmds = len(seg_cmd) + len(existing_cmd)
+        macho = bytearray(8192)
+        struct.pack_into("<8I", macho, 0, MH_MAGIC_64, 0x0100000C, 0, 2, 2, sizeofcmds, 0, 0)
+        macho[32:32 + len(seg_cmd)] = seg_cmd
+        macho[32 + len(seg_cmd):32 + sizeofcmds] = existing_cmd
+        macho[4096:4100] = b"CODE"
+
+        injected = inject_load_dylib(bytes(macho), DYLIB_INSTALL_NAME)
+        self.assertEqual(
+            list_load_dylibs(injected),
+            ["@rpath/sts2.framework/sts2", DYLIB_INSTALL_NAME],
+        )
+        # Idempotent if called a second time
+        self.assertEqual(inject_load_dylib(injected, DYLIB_INSTALL_NAME), injected)
+        # Code bytes untouched
+        self.assertEqual(injected[4096:4100], b"CODE")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_ipa = root / "base.ipa"
+            dylib_file = root / "StS2Mono.dylib"
+            dotnet_zip = root / "dotnet.zip"
+            out_ipa = root / "all_in_one.ipa"
+
+            dylib_file.write_bytes(b"FAKE_DYLIB_PAYLOAD")
+            with zipfile.ZipFile(dotnet_zip, "w", zipfile.ZIP_DEFLATED) as dz:
+                dz.writestr("dotnet/sts2.dll", b"STS2_DLL")
+                dz.writestr("dotnet/System.Private.CoreLib.dll", b"CORELIB")
+                dz.writestr("dotnet/GodotSharp.dll", b"GODOTSHARP")
+                dz.writestr("dotnet/ignore.pdb", b"PDB_SKIP")
+
+            with zipfile.ZipFile(base_ipa, "w") as bz:
+                for d in ("Payload/", APP):
+                    zi = zipfile.ZipInfo(d)
+                    zi.external_attr = 0x41ED0010
+                    bz.writestr(zi, b"")
+                exe_zi = zipfile.ZipInfo(APP + "sts2")
+                exe_zi.external_attr = 0x81ED0000
+                bz.writestr(exe_zi, bytes(macho))
+                pck_zi = zipfile.ZipInfo(APP + "sts2.pck")
+                pck_zi.external_attr = 0x81A40000
+                bz.writestr(pck_zi, make_test_pack(b"PCKDATA"))
+
+            fp = pack_all_in_one(base_ipa, dylib_file, dotnet_zip, out_ipa)
+            self.assertTrue(fp.startswith("v0.114.0-"))
+            self.assertEqual(audit_zip_local_headers(out_ipa), [])
+
+            with zipfile.ZipFile(out_ipa) as zf:
+                self.assertIsNone(zf.testzip())
+                names = zf.namelist()
+                self.assertEqual(names[-1], APP + "sts2.pck")
+                self.assertIn(APP + "Frameworks/StS2Mono.dylib", names)
+                self.assertIn(APP + BUNDLED_DOTNET_DIR + "/sts2.dll", names)
+                self.assertIn(APP + BUNDLED_DOTNET_DIR + "/.bundle_fingerprint", names)
+                self.assertNotIn(APP + BUNDLED_DOTNET_DIR + "/ignore.pdb", names)
+                self.assertLess(names.index(APP + "Frameworks/StS2Mono.dylib"), names.index(APP + "sts2.pck"))
+                self.assertLess(names.index(APP + BUNDLED_DOTNET_DIR + "/sts2.dll"), names.index(APP + "sts2.pck"))
+                self.assertIn(DYLIB_INSTALL_NAME, list_load_dylibs(zf.read(APP + "sts2")))
+                self.assertEqual(zf.getinfo(APP + "Frameworks/StS2Mono.dylib").external_attr >> 16, 0o100755)
 
 
 if __name__ == "__main__":
