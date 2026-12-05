@@ -228,6 +228,65 @@ if (onGetMods != null)
 // ---- Backward-compat forwarding overloads for old-version mods on v0.114.0 ----
 LegacyCompatShims.Inject(module, fixes);
 
+// ---- Safe iOS & skin-mod runtime fallbacks ----
+// 1. NSpineAutoPlayer: allow skin mods with 2+ Spine animations (e.g. ClaudeFool, KaguyaSilentRavenSkin)
+//    to loop their idle/first animation instead of throwing InvalidOperationException.
+TypeDefinition? spineAutoPlayer = module.GetType("MegaCrit.Sts2.Core.Nodes.Animation.NSpineAutoPlayer");
+TypeDefinition? spineClosure = spineAutoPlayer?.NestedTypes.SingleOrDefault(nt =>
+    nt.Fields.Any(f => f.FieldType.FullName == "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaSprite")
+    && nt.Methods.Any(m => m.Parameters.Count == 1
+        && m.Parameters[0].ParameterType.FullName == "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaAnimationState"));
+if (spineClosure != null)
+{
+    FieldDefinition spriteField = spineClosure.Fields.Single(f => f.FieldType.FullName == "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaSprite");
+    MethodDefinition spineCb = spineClosure.Methods.Single(m => m.Parameters.Count == 1
+        && m.Parameters[0].ParameterType.FullName == "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaAnimationState");
+    MethodReference playAutoSpine = GameFix("CompatGameShims", "PlayAutoSpineAnimation");
+    Replace(spineCb, il =>
+    {
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldfld, spriteField);
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Call, playAutoSpine);
+        il.Emit(OpCodes.Ret);
+    });
+}
+
+// 2. NCursorManager.UpdateCursor: suppress unsupported custom mouse cursor calls on iOS
+//    (eliminates 2,000+ per-fight warning log lines from cursor-animating mods such as Denia).
+TypeDefinition? cursorMgr = module.GetType("MegaCrit.Sts2.Core.Nodes.CommonUi.NCursorManager");
+MethodDefinition? updateCursor = cursorMgr?.Methods.SingleOrDefault(m => m.Name == "UpdateCursor" && m.Parameters.Count == 0);
+if (updateCursor != null)
+{
+    MethodReference safeSetCursor = GameFix("CompatGameShims", "SetCustomMouseCursorSafe");
+    int replacedCursorCalls = 0;
+    foreach (Instruction ins in updateCursor.Body.Instructions)
+    {
+        if (ins.Operand is MethodReference { Name: "SetCustomMouseCursor" } mr
+            && mr.DeclaringType.FullName == "Godot.Input")
+        {
+            ins.OpCode = OpCodes.Call;
+            ins.Operand = safeSetCursor;
+            replacedCursorCalls++;
+        }
+    }
+    Console.WriteLine($"  NCursorManager.UpdateCursor: guarded {replacedCursorCalls} SetCustomMouseCursor call(s) on iOS");
+}
+
+// 3. OsDebugInfo.FormatBytes: avoid IndexOutOfRangeException when iOS denies vm.pagesize/swapusage (-1 -> ulong.MaxValue).
+TypeDefinition? osDebugInfo = module.GetType("MegaCrit.Sts2.Core.Debug.OsDebugInfo");
+MethodDefinition? formatBytes = osDebugInfo?.Methods.SingleOrDefault(m => m.Name == "FormatBytes" && m.Parameters.Count == 1);
+if (formatBytes != null)
+{
+    MethodReference safeFormatBytes = GameFix("CompatGameShims", "FormatBytesSafe");
+    Replace(formatBytes, il =>
+    {
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Call, safeFormatBytes);
+        il.Emit(OpCodes.Ret);
+    });
+}
+
 // ---- Existing iOS font, warmup, and touch hooks ----
 TypeDefinition game = module.GetType("MegaCrit.Sts2.Core.Nodes.NGame")!;
 MethodDefinition ready = game.Methods.Single(m => m.Name == "_Ready" && m.Parameters.Count == 0);

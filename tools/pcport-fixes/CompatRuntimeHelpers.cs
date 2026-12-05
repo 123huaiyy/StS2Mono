@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using Godot;
+using MegaCrit.Sts2.Core.Bindings.MegaSpine;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.ValueProps;
 
@@ -519,6 +520,83 @@ public static class CompatGameShims
     }
 
     public static bool InterpreterInliningAlreadyDisabled(MethodBase? _) => true;
+
+    /// <summary>
+    /// Allows skin mods whose Spine character-select backgrounds bundle multiple animations
+    /// (e.g. ClaudeFool with 2, KaguyaSilentRavenSkin with 6) to play cleanly instead of
+    /// crashing NSpineAutoPlayer._Ready() with InvalidOperationException.
+    /// </summary>
+    public static void PlayAutoSpineAnimation(MegaSprite? sprite, MegaAnimationState? animState)
+    {
+        if (sprite == null || animState == null)
+            return;
+        IReadOnlyList<string>? anims = sprite.GetSkeleton()?.GetData()?.GetAnimationNames();
+        if (anims == null || anims.Count == 0)
+            return;
+
+        string chosen = SelectAutoSpineAnimation(anims);
+        animState.SetAnimation(chosen, true, 0);
+    }
+
+    internal static string SelectAutoSpineAnimation(IReadOnlyList<string> anims)
+    {
+        if (anims.Count == 1)
+            return anims[0];
+
+        string[] exactOrder = ["idle", "idle_loop", "loop", "animation", "default"];
+        foreach (string candidate in exactOrder)
+        {
+            for (int i = 0; i < anims.Count; i++)
+            {
+                if (string.Equals(anims[i], candidate, StringComparison.OrdinalIgnoreCase))
+                    return anims[i];
+            }
+        }
+        for (int i = 0; i < anims.Count; i++)
+        {
+            if (anims[i].Contains("idle", StringComparison.OrdinalIgnoreCase)
+                || anims[i].Contains("loop", StringComparison.OrdinalIgnoreCase))
+                return anims[i];
+        }
+        return anims[0];
+    }
+
+    /// <summary>
+    /// No-op on iOS where DisplayServer does not support custom mouse cursors, eliminating
+    /// thousands of per-frame "Custom cursor shape not supported" log warnings from cursor mods (e.g. Denia).
+    /// </summary>
+    public static void SetCustomMouseCursorSafe(Resource? image, Input.CursorShape shape, Vector2? hotspot)
+    {
+        if (OperatingSystem.IsIOS())
+            return;
+        Input.SetCustomMouseCursor(image, shape, hotspot);
+    }
+
+    public static void CursorSetCustomImageSafe(Resource? cursor, DisplayServer.CursorShape shape, Vector2? hotspot)
+    {
+        if (OperatingSystem.IsIOS())
+            return;
+        DisplayServer.CursorSetCustomImage(cursor, shape, hotspot);
+    }
+
+    /// <summary>
+    /// Bounds-safe replacement for OsDebugInfo.FormatBytes when iOS sandbox denies vm.pagesize/swapusage
+    /// and Godot returns -1 cast to ulong.MaxValue.
+    /// </summary>
+    public static string FormatBytesSafe(ulong bytes)
+    {
+        if (bytes == ulong.MaxValue)
+            return "N/A";
+        string[] suffixes = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+        int idx = 0;
+        decimal value = bytes;
+        while (idx < suffixes.Length - 1 && Math.Round(value / 1024m) >= 1m)
+        {
+            value /= 1024m;
+            idx++;
+        }
+        return $"{value:n1}{suffixes[idx]}";
+    }
 }
 
 /// <summary>

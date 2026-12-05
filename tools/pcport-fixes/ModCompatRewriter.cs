@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 7;
+    public const int EngineVersion = 8;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -1074,6 +1074,7 @@ public static class ModCompatRewriter
         int processEdits = 0;
         int loaderEdits = 0;
         int rdEdits = 0;
+        int cursorEdits = 0;
         var cache = new Dictionary<string, MethodReference>(StringComparer.Ordinal);
 
         MethodReference? GetCompat(string typeName, string methodName, string[] paramTypes)
@@ -1229,6 +1230,21 @@ public static class ModCompatRewriter
                             }
                         }
                     }
+                    else if ((decl == "Godot.Input" && mr.Name == "SetCustomMouseCursor")
+                        || (decl == "Godot.DisplayServer" && mr.Name == "CursorSetCustomImage"))
+                    {
+                        string mapped = mr.Name == "SetCustomMouseCursor"
+                            ? "SetCustomMouseCursorSafe"
+                            : "CursorSetCustomImageSafe";
+                        string[] pTypes = mr.Parameters.Select(p => p.ParameterType.FullName).ToArray();
+                        MethodReference? replacement = GetCompat("StS2Mono.GameFixes.CompatGameShims", mapped, pTypes);
+                        if (replacement != null)
+                        {
+                            ins.OpCode = OpCodes.Call;
+                            ins.Operand = replacement;
+                            cursorEdits++;
+                        }
+                    }
                 }
             }
         }
@@ -1241,8 +1257,10 @@ public static class ModCompatRewriter
             report.Actions.Add($"已将 {processEdits} 处桌面 Process.Start 调用重定向为 iOS 安全实现");
         if (rdEdits > 0)
             report.Actions.Add($"已为 {rdEdits} 处 RenderingDevice 渲染管线调用注入 iOS Metal 格式兼容适配");
+        if (cursorEdits > 0)
+            report.Actions.Add($"已为 {cursorEdits} 处自定义鼠标指针调用注入 iOS 静默兼容垫片（消除无指针警告刷屏）");
 
-        return ioEdits + processEdits + loaderEdits + rdEdits;
+        return ioEdits + processEdits + loaderEdits + rdEdits + cursorEdits;
     }
 
     /// <summary>

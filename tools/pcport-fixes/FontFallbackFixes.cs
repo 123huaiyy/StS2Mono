@@ -86,9 +86,13 @@ public static class FontFallbackFixes
         if (!initialized)
         {
             chineseFont = ResourceLoader.Load<FontFile>(ChineseFontPath);
-            var pingFang = new SystemFont { FontNames = ["PingFang SC"] };
-            if (pingFang.HasChar('中'))
-                systemFont = pingFang;
+            string pingFangPath = OS.GetSystemFontPath("PingFang SC");
+            if (!string.IsNullOrEmpty(pingFangPath))
+            {
+                var pingFang = new SystemFont { FontNames = ["PingFang SC"] };
+                if (pingFang.HasChar('中'))
+                    systemFont = pingFang;
+            }
 
             initialized = true;
             GD.Print($"[StS2Mono] CJK font fallback: bundled={chineseFont is not null}, iOS={systemFont is not null}");
