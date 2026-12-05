@@ -271,25 +271,40 @@ if (spineClosure != null)
     });
 }
 
-// 2. NCursorManager.UpdateCursor: suppress unsupported custom mouse cursor calls on iOS
-//    (eliminates 2,000+ per-fight warning log lines from cursor-animating mods such as Denia).
-TypeDefinition? cursorMgr = module.GetType("MegaCrit.Sts2.Core.Nodes.CommonUi.NCursorManager");
-MethodDefinition? updateCursor = cursorMgr?.Methods.SingleOrDefault(m => m.Name == "UpdateCursor" && m.Parameters.Count == 0);
-if (updateCursor != null)
+// 2. Guard unsupported desktop mouse cursor / mouse mode / warp calls on iOS across sts2.dll
+//    (eliminates thousands of "Custom cursor shape" & "Mouse is not supported" log warnings during combat).
 {
     MethodReference safeSetCursor = GameFix("CompatGameShims", "SetCustomMouseCursorSafe");
-    int replacedCursorCalls = 0;
-    foreach (Instruction ins in updateCursor.Body.Instructions)
+    MethodReference safeSetMouseMode = GameFix("CompatGameShims", "SetMouseModeSafe");
+    MethodReference safeWarpMouse = GameFix("CompatGameShims", "WarpMouseSafe");
+    int replacedMouseCalls = 0;
+    foreach (TypeDefinition t in module.GetTypes())
     {
-        if (ins.Operand is MethodReference { Name: "SetCustomMouseCursor" } mr
-            && mr.DeclaringType.FullName == "Godot.Input")
+        foreach (MethodDefinition m in t.Methods)
         {
-            ins.OpCode = OpCodes.Call;
-            ins.Operand = safeSetCursor;
-            replacedCursorCalls++;
+            if (!m.HasBody)
+                continue;
+            foreach (Instruction ins in m.Body.Instructions)
+            {
+                if (ins.Operand is not MethodReference mr || mr.DeclaringType.FullName != "Godot.Input")
+                    continue;
+                MethodReference? replacement = mr.Name switch
+                {
+                    "SetCustomMouseCursor" => safeSetCursor,
+                    "set_MouseMode" => safeSetMouseMode,
+                    "WarpMouse" => safeWarpMouse,
+                    _ => null,
+                };
+                if (replacement != null)
+                {
+                    ins.OpCode = OpCodes.Call;
+                    ins.Operand = replacement;
+                    replacedMouseCalls++;
+                }
+            }
         }
     }
-    Console.WriteLine($"  NCursorManager.UpdateCursor: guarded {replacedCursorCalls} SetCustomMouseCursor call(s) on iOS");
+    Console.WriteLine($"  iOS Mouse/Cursor guard: replaced {replacedMouseCalls} Godot.Input mouse/cursor call(s) in sts2.dll");
 }
 
 // 3. OsDebugInfo.FormatBytes: avoid IndexOutOfRangeException when iOS denies vm.pagesize/swapusage (-1 -> ulong.MaxValue).

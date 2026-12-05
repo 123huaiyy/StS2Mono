@@ -204,19 +204,41 @@ public static class CompatAssemblyBridge
         string modId = ModCompatibility.GetActiveModIdOrFallback("stream-mod");
         (byte[] finalBytes, CompatRewriteResult rewrite) = ModCompatRewriter.PrepareAssemblyBytes(modId, raw);
         ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
-        Assembly loaded;
-        if (rewrite.WasRewritten)
+        Assembly? loaded = null;
+
+        // Prefer loading from the materialized .sts2compat_cache path inside Documents/mods/ so
+        // Mono's sts2mono_is_mod_method() recognizes streamed sub-assemblies (e.g. figure_Saya.Impl)
+        // for Android platform spoof, IsDynamicCodeCompiled=true, and C-level drift fallback.
+        if (!string.IsNullOrEmpty(rewrite.LoadedPath) && File.Exists(rewrite.LoadedPath))
         {
-            Console.WriteLine($"[StS2Mono] AutoCompat adapted streamed DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache})");
-            using var ms = new MemoryStream(finalBytes, writable: false);
-            loaded = context.LoadFromStream(ms);
+            try
+            {
+                loaded = context.LoadFromAssemblyPath(rewrite.LoadedPath);
+                if (rewrite.WasRewritten)
+                    Console.WriteLine($"[StS2Mono] AutoCompat adapted streamed DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache}, disk=True)");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[StS2Mono] Disk-backed load fallback to stream for '{modId}': {ex.GetType().Name}: {ex.Message}");
+                loaded = null;
+            }
         }
-        else
+
+        if (loaded == null)
         {
-            using var origMs = new MemoryStream(raw, writable: false);
-            loaded = assemblySymbols != null
-                ? context.LoadFromStream(origMs, assemblySymbols)
-                : context.LoadFromStream(origMs);
+            if (rewrite.WasRewritten)
+            {
+                Console.WriteLine($"[StS2Mono] AutoCompat adapted streamed DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache}, disk=False)");
+                using var ms = new MemoryStream(finalBytes, writable: false);
+                loaded = context.LoadFromStream(ms);
+            }
+            else
+            {
+                using var origMs = new MemoryStream(raw, writable: false);
+                loaded = assemblySymbols != null
+                    ? context.LoadFromStream(origMs, assemblySymbols)
+                    : context.LoadFromStream(origMs);
+            }
         }
         CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(loaded);
         return loaded;
@@ -229,15 +251,34 @@ public static class CompatAssemblyBridge
         string modId = ModCompatibility.GetActiveModIdOrFallback("mem-mod");
         (byte[] finalBytes, CompatRewriteResult rewrite) = ModCompatRewriter.PrepareAssemblyBytes(modId, rawAssembly);
         ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
-        Assembly loaded;
-        if (rewrite.WasRewritten)
+        Assembly? loaded = null;
+
+        if (!string.IsNullOrEmpty(rewrite.LoadedPath) && File.Exists(rewrite.LoadedPath))
         {
-            Console.WriteLine($"[StS2Mono] AutoCompat adapted in-memory DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache})");
-            loaded = Assembly.Load(finalBytes);
+            try
+            {
+                loaded = AssemblyLoadContext.Default.LoadFromAssemblyPath(rewrite.LoadedPath);
+                if (rewrite.WasRewritten)
+                    Console.WriteLine($"[StS2Mono] AutoCompat adapted in-memory DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache}, disk=True)");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[StS2Mono] Disk-backed load fallback to Assembly.Load for '{modId}': {ex.GetType().Name}: {ex.Message}");
+                loaded = null;
+            }
         }
-        else
+
+        if (loaded == null)
         {
-            loaded = rawSymbolStore != null ? Assembly.Load(rawAssembly, rawSymbolStore) : Assembly.Load(rawAssembly);
+            if (rewrite.WasRewritten)
+            {
+                Console.WriteLine($"[StS2Mono] AutoCompat adapted in-memory DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache}, disk=False)");
+                loaded = Assembly.Load(finalBytes);
+            }
+            else
+            {
+                loaded = rawSymbolStore != null ? Assembly.Load(rawAssembly, rawSymbolStore) : Assembly.Load(rawAssembly);
+            }
         }
         CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(loaded);
         return loaded;
@@ -353,11 +394,47 @@ public static class CompatFileIo
 
     public static string ReadAllText(string path) => File.ReadAllText(NormalizeReadPath(path));
     public static string ReadAllText(string path, System.Text.Encoding encoding) => File.ReadAllText(NormalizeReadPath(path), encoding);
+    public static Task<string> ReadAllTextAsync(string path, CancellationToken cancellationToken = default) =>
+        File.ReadAllTextAsync(NormalizeReadPath(path), cancellationToken);
+    public static Task<string> ReadAllTextAsync(string path, System.Text.Encoding encoding, CancellationToken cancellationToken = default) =>
+        File.ReadAllTextAsync(NormalizeReadPath(path), encoding, cancellationToken);
     public static string[] ReadAllLines(string path) => File.ReadAllLines(NormalizeReadPath(path));
     public static string[] ReadAllLines(string path, System.Text.Encoding encoding) => File.ReadAllLines(NormalizeReadPath(path), encoding);
     public static byte[] ReadAllBytes(string path) => File.ReadAllBytes(NormalizeReadPath(path));
+    public static Task<byte[]> ReadAllBytesAsync(string path, CancellationToken cancellationToken = default) =>
+        File.ReadAllBytesAsync(NormalizeReadPath(path), cancellationToken);
     public static FileStream OpenRead(string path) => File.OpenRead(NormalizeReadPath(path));
     public static StreamReader OpenText(string path) => File.OpenText(NormalizeReadPath(path));
+    public static FileStream Open(string path, FileMode mode) =>
+        File.Open(NormalizePathForMode(path, mode, System.IO.FileAccess.ReadWrite), mode);
+    public static FileStream Open(string path, FileMode mode, System.IO.FileAccess access) =>
+        File.Open(NormalizePathForMode(path, mode, access), mode, access);
+    public static FileStream Open(string path, FileMode mode, System.IO.FileAccess access, FileShare share) =>
+        File.Open(NormalizePathForMode(path, mode, access), mode, access, share);
+
+    private static string NormalizePathForMode(string path, FileMode mode, System.IO.FileAccess access)
+    {
+        bool readOnly = mode == FileMode.Open && access == System.IO.FileAccess.Read;
+        if (readOnly)
+            return NormalizeReadPath(path);
+        string target = NormalizeWritePath(path);
+        EnsureParentDirectory(target);
+        return target;
+    }
+
+    public static void AppendAllText(string path, string? contents)
+    {
+        string target = NormalizeWritePath(path);
+        EnsureParentDirectory(target);
+        File.AppendAllText(target, contents);
+    }
+
+    public static void AppendAllText(string path, string? contents, System.Text.Encoding encoding)
+    {
+        string target = NormalizeWritePath(path);
+        EnsureParentDirectory(target);
+        File.AppendAllText(target, contents, encoding);
+    }
 
     public static void WriteAllText(string path, string? contents)
     {
@@ -605,6 +682,27 @@ public static class CompatGameShims
         if (OperatingSystem.IsIOS())
             return;
         DisplayServer.CursorSetCustomImage(cursor, shape, hotspot);
+    }
+
+    public static void SetMouseModeSafe(Input.MouseModeEnum mode)
+    {
+        if (OperatingSystem.IsIOS())
+            return;
+        Input.MouseMode = mode;
+    }
+
+    public static void MouseSetModeSafe(DisplayServer.MouseMode mode)
+    {
+        if (OperatingSystem.IsIOS())
+            return;
+        DisplayServer.MouseSetMode(mode);
+    }
+
+    public static void WarpMouseSafe(Vector2 position)
+    {
+        if (OperatingSystem.IsIOS())
+            return;
+        Input.WarpMouse(position);
     }
 
     /// <summary>

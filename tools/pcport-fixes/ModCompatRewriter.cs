@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 10;
+    public const int EngineVersion = 11;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -249,13 +249,11 @@ public static class ModCompatRewriter
                 try
                 {
                     CompatRewriteResult? saved = JsonSerializer.Deserialize<CompatRewriteResult>(File.ReadAllText(cachedMeta));
-                    if (saved != null)
+                    if (saved != null && File.Exists(cachedDll))
                     {
                         saved.FromCache = true;
-                        if (saved.WasRewritten && File.Exists(cachedDll))
-                            return (File.ReadAllBytes(cachedDll), saved);
-                        if (!saved.WasRewritten)
-                            return (rawAssemblyBytes, saved);
+                        saved.LoadedPath = cachedDll;
+                        return (saved.WasRewritten ? File.ReadAllBytes(cachedDll) : rawAssemblyBytes, saved);
                     }
                 }
                 catch
@@ -317,19 +315,22 @@ public static class ModCompatRewriter
                 }
                 finalBytes = outMs.ToArray();
                 result.WasRewritten = true;
+            }
 
-                try
-                {
-                    Directory.CreateDirectory(cacheDir);
-                    string tmp = cachedDll + ".tmp";
-                    File.WriteAllBytes(tmp, finalBytes);
-                    File.Move(tmp, cachedDll, overwrite: true);
-                    result.LoadedPath = cachedDll;
-                }
-                catch
-                {
-                    // Non-fatal cache write failure; in-memory bytes still succeed.
-                }
+            // Always materialize streamed/in-memory mod assemblies into Documents/mods/.sts2compat_cache/
+            // so CompatAssemblyBridge can load them via LoadFromAssemblyPath and Mono's sts2mono_is_mod_method()
+            // recognizes their path inside /Documents/mods/ (keeping Android spoof + C drift adapter active).
+            try
+            {
+                Directory.CreateDirectory(cacheDir);
+                string tmp = cachedDll + ".tmp";
+                File.WriteAllBytes(tmp, finalBytes);
+                File.Move(tmp, cachedDll, overwrite: true);
+                result.LoadedPath = cachedDll;
+            }
+            catch
+            {
+                // Non-fatal cache write failure; in-memory bytes still succeed.
             }
 
             try
@@ -1208,12 +1209,16 @@ public static class ModCompatRewriter
                         {
                             "Exists" => "FileExists",
                             "ReadAllText" => "ReadAllText",
+                            "ReadAllTextAsync" => "ReadAllTextAsync",
                             "ReadAllLines" => "ReadAllLines",
                             "ReadAllBytes" => "ReadAllBytes",
+                            "ReadAllBytesAsync" => "ReadAllBytesAsync",
                             "OpenRead" => "OpenRead",
                             "OpenText" => "OpenText",
+                            "Open" => "Open",
                             "WriteAllText" => "WriteAllText",
                             "WriteAllBytes" => "WriteAllBytes",
+                            "AppendAllText" => "AppendAllText",
                             _ => null,
                         };
                         if (mapped != null)
@@ -1324,12 +1329,18 @@ public static class ModCompatRewriter
                             }
                         }
                     }
-                    else if ((decl == "Godot.Input" && mr.Name == "SetCustomMouseCursor")
-                        || (decl == "Godot.DisplayServer" && mr.Name == "CursorSetCustomImage"))
+                    else if ((decl == "Godot.Input" && mr.Name is "SetCustomMouseCursor" or "set_MouseMode" or "WarpMouse")
+                        || (decl == "Godot.DisplayServer" && mr.Name is "CursorSetCustomImage" or "MouseSetMode"))
                     {
-                        string mapped = mr.Name == "SetCustomMouseCursor"
-                            ? "SetCustomMouseCursorSafe"
-                            : "CursorSetCustomImageSafe";
+                        string mapped = mr.Name switch
+                        {
+                            "SetCustomMouseCursor" => "SetCustomMouseCursorSafe",
+                            "CursorSetCustomImage" => "CursorSetCustomImageSafe",
+                            "set_MouseMode" => "SetMouseModeSafe",
+                            "MouseSetMode" => "MouseSetModeSafe",
+                            "WarpMouse" => "WarpMouseSafe",
+                            _ => "",
+                        };
                         string[] pTypes = mr.Parameters.Select(p => p.ParameterType.FullName).ToArray();
                         MethodReference? replacement = GetCompat("StS2Mono.GameFixes.CompatGameShims", mapped, pTypes);
                         if (replacement != null)
