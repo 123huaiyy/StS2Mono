@@ -16,6 +16,57 @@ public static class ModCompatibility
     public static bool ShouldSkipDirectory(string? path) => ModControlStore.ShouldSkipDirectory(path);
 
     /// <summary>
+    /// Resolves the active local mods directory on iOS.
+    /// Under standalone certificate signers (ESign / 全能签 / 轻松签 / AltStore / SideStore / Sideloadly),
+    /// the .app bundle is strictly read-only so bridge.m cannot create the &lt;app&gt;/mods symlink.
+    /// Reading directly from Documents/mods ensures both LiveContainer and standalone sideloads discover
+    /// local and Steam Workshop mods seamlessly (and matches Mono's "/Documents/mods/" mod path check).
+    /// </summary>
+    public static string ResolveModsDirectory(string defaultModsDir)
+    {
+        if (!OperatingSystem.IsIOS())
+            return defaultModsDir;
+
+        string docsMods = ModControlStore.ModsDir;
+        try
+        {
+            if (!Directory.Exists(docsMods))
+                Directory.CreateDirectory(docsMods);
+        }
+        catch
+        {
+            // Fall through to existence checks below.
+        }
+
+        if (!Directory.Exists(docsMods))
+            return defaultModsDir;
+
+        if (!Directory.Exists(defaultModsDir))
+        {
+            Log.Info($"[StS2Mono] App bundle mods path unavailable (read-only bundle / standalone sideload); using '{docsMods}'");
+            return docsMods;
+        }
+
+        try
+        {
+            var bundleDir = new DirectoryInfo(defaultModsDir);
+            if (bundleDir.LinkTarget != null)
+                return docsMods;
+
+            bool docsHasEntries = Directory.EnumerateFileSystemEntries(docsMods)
+                .Any(p => !ShouldSkipDirectory(p));
+            if (docsHasEntries || !Directory.EnumerateFileSystemEntries(defaultModsDir).Any())
+                return docsMods;
+        }
+        catch
+        {
+            return docsMods;
+        }
+
+        return defaultModsDir;
+    }
+
+    /// <summary>
     /// Runs at the beginning of ModManager.Initialize / before directory scanning.
     /// Syncs Workshop symlinks and checks if the previous launch crashed while loading a mod.
     /// </summary>

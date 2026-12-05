@@ -125,6 +125,7 @@ public static class PckCompatSanitizer
             }
 
             var replacements = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var patchedScriptNames = new List<string>();
             int s3tcCount = 0;
             int bptcCount = 0;
             int unsupportedBcCount = 0;
@@ -172,6 +173,8 @@ public static class PckCompatSanitizer
                     {
                         replacements[entry.Name] = patchedScript;
                         result.PatchedScripts++;
+                        patchedScriptNames.Add(entry.Name);
+                        Console.WriteLine($"[StS2Mono] PckCompatSanitizer patched GDScript platform check in '{safeMod}': {entry.Name}");
                     }
                 }
                 else if (entry.Name.EndsWith(".gdshader", StringComparison.OrdinalIgnoreCase) && entry.Size <= 256 * 1024)
@@ -218,7 +221,12 @@ public static class PckCompatSanitizer
                     result.Actions.Add($"已自动将资源包内 {s3tcCount} 张 PC 端 S3TC/RGTC 压缩贴图转码为 iOS 通用 RGBA8");
 
                 if (result.PatchedScripts > 0)
-                    result.Actions.Add($"已自动同步 {result.PatchedScripts} 个 GDScript 脚本的移动端平台判定以兼容 iOS");
+                {
+                    string scriptList = patchedScriptNames.Count > 0
+                        ? $" ({string.Join(", ", patchedScriptNames.Take(4))})"
+                        : "";
+                    result.Actions.Add($"已自动同步 {result.PatchedScripts} 个 GDScript 脚本的移动端平台判定以兼容 iOS{scriptList}");
+                }
             }
             else
             {

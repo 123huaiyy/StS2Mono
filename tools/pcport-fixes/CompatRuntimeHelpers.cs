@@ -275,6 +275,32 @@ public static class CompatFileIo
         if (File.Exists(normalized) || Directory.Exists(normalized))
             return normalized;
 
+        // Under standalone iOS sideloading (ESign / AltStore / Sideloadly), <bundle>.app is read-only
+        // so <bundle>.app/mods cannot be symlinked. Remap any missing .app/mods/... lookup to Documents/mods/...
+        if (OperatingSystem.IsIOS())
+        {
+            const string marker = ".app/mods";
+            int markerIdx = normalized.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (markerIdx >= 0)
+            {
+                int after = markerIdx + marker.Length;
+                if (after == normalized.Length)
+                {
+                    normalized = ModControlStore.ModsDir.Replace('\\', '/');
+                    if (Directory.Exists(normalized))
+                        return normalized;
+                }
+                else if (normalized[after] == '/')
+                {
+                    string rel = normalized[(after + 1)..];
+                    string candidate = Path.Combine(ModControlStore.ModsDir, rel).Replace('\\', '/');
+                    if (File.Exists(candidate) || Directory.Exists(candidate))
+                        return candidate;
+                    normalized = candidate;
+                }
+            }
+        }
+
         if (!OperatingSystem.IsWindows())
         {
             string? resolved = TryResolveCaseInsensitive(normalized);

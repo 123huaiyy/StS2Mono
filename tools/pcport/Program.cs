@@ -162,6 +162,25 @@ Prepend(modInit, il => new[]
     il.Create(OpCodes.Call, GameFix("ModCompatibility", "PrepareModSession")),
 });
 
+// 3b. ModManager.<Initialize>d__*.MoveNext: resolve local mods directory to Documents/mods on iOS
+//     so standalone certificate signers (ESign / AltStore / SideStore / Sideloadly) with read-only .app bundles load mods.
+TypeDefinition modInitStateMachine = mods.NestedTypes.Single(nt =>
+    nt.Name.Contains("<Initialize>", StringComparison.Ordinal)
+    && nt.Methods.Any(m => m.Name == "MoveNext" && m.HasBody));
+MethodDefinition modInitMoveNext = modInitStateMachine.Methods.Single(m => m.Name == "MoveNext" && m.HasBody);
+modInitMoveNext.Body.SimplifyMacros();
+{
+    ILProcessor smIl = modInitMoveNext.Body.GetILProcessor();
+    Instruction combineMods = modInitMoveNext.Body.Instructions.Single(i =>
+        i.OpCode == OpCodes.Ldstr && i.Operand is string s && s == "mods"
+        && i.Next is { OpCode.Code: Code.Call, Operand: MethodReference { Name: "Combine" } mr }
+        && mr.DeclaringType.FullName == "System.IO.Path")
+        .Next!;
+    smIl.InsertAfter(combineMods, smIl.Create(OpCodes.Call, GameFix("ModCompatibility", "ResolveModsDirectory")));
+}
+modInitMoveNext.Body.OptimizeMacros();
+Console.WriteLine("  ModManager.Initialize: redirected iOS local mods path to Documents/mods (LiveContainer + ESign/standalone)");
+
 // 4. ModManager.RemoveDisabledMods entry: enforce user toggles + Crash Sentinel quarantine + populate report
 FieldDefinition modsListField = mods.Fields.Single(f => f.Name == "_mods");
 FieldDefinition modSettingsField = mods.Fields.Single(f => f.Name == "_settings");

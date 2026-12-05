@@ -86,12 +86,18 @@ public static class FontFallbackFixes
         if (!initialized)
         {
             chineseFont = ResourceLoader.Load<FontFile>(ChineseFontPath);
-            string pingFangPath = OS.GetSystemFontPath("PingFang SC");
-            if (!string.IsNullOrEmpty(pingFangPath))
+            // Only probe iOS system PingFang SC if the bundled SourceHanSerifSC font is unavailable.
+            // On iOS sandbox, OS.GetSystemFontPath("PingFang SC") returns a .ttc path that FreeType
+            // cannot open across all 32 faces, spamming 130+ startup errors while returning HasChar=false.
+            if (chineseFont is null)
             {
-                var pingFang = new SystemFont { FontNames = ["PingFang SC"] };
-                if (pingFang.HasChar('中'))
-                    systemFont = pingFang;
+                string pingFangPath = OS.GetSystemFontPath("PingFang SC");
+                if (!string.IsNullOrEmpty(pingFangPath) && System.IO.File.Exists(pingFangPath))
+                {
+                    var pingFang = new SystemFont { FontNames = ["PingFang SC"] };
+                    if (pingFang.HasChar('中'))
+                        systemFont = pingFang;
+                }
             }
 
             initialized = true;
