@@ -1,9 +1,13 @@
+using System.Runtime.InteropServices;
 using Godot;
 
 namespace StS2Mono.GameFixes;
 
 public partial class TouchShortcuts : CanvasLayer
 {
+    [DllImport("libcoreclr", EntryPoint = "sts2mono_set_preferred_fps")]
+    private static extern int NativeSetPreferredFps(int fps);
+
     private const string SettingsPath = "user://mobile_touch.cfg";
     private const int EmulatedMouse = -1;
     private static readonly StringName Confirm = "ui_confirm";
@@ -30,6 +34,7 @@ public partial class TouchShortcuts : CanvasLayer
         ("alphaDown", "提高透明度"), ("alphaUp", "降低透明度"),
         ("hideKeys", ""), ("auto", ""),
         ("warm", ""), ("hotkeys", ""),
+        ("perfRender", ""), ("fpsMode", ""),
         ("workshop", "工坊与模组"), ("close", "完成"),
     ];
 
@@ -40,9 +45,15 @@ public partial class TouchShortcuts : CanvasLayer
         public float Alpha = 0.8f;
     }
 
+    private static bool activePerfRender = OperatingSystem.IsIOS();
+    private static bool activeHighRefresh;
+    private static bool graphicsOptionsLoaded;
+
     private readonly Dictionary<string, Layout> keys = new();
     private readonly Dictionary<string, Button> buttons = new();
     private readonly HashSet<int> captured = new();
+    private Button? gearButton;
+    private bool lastGearVisible = true;
     private Panel panel = null!;
     private Label title = null!;
     private TextureRect? gearAvatar;
@@ -56,6 +67,8 @@ public partial class TouchShortcuts : CanvasLayer
     private bool autoHide = true;
     private bool shortcutsHidden;
     private bool showModHotkeys;
+    private bool perfRender = OperatingSystem.IsIOS();
+    private bool highRefresh;
     private bool usingController;
     private bool suppressMouse;
     private ulong gearDeadline;
@@ -68,11 +81,14 @@ public partial class TouchShortcuts : CanvasLayer
         Layer = 100;
         Defaults();
         LoadSettings();
+        SyncActiveGraphicsOptions();
         LoadThemeTextures();
 
         AddStyledButton("confirm", "✓ 确认", bg: "123225f0", border: "56d38acc", fontColor: "e9fff2", radius: 16, shadow: 6, icon: silentEnergyTexture);
         AddStyledButton("cancel", "✕ 取消", bg: "33161cf0", border: "d86c74cc", fontColor: "ffecee", radius: 16, shadow: 6);
         AddStyledButton("gear", silentAvatarTexture == null ? "⚙" : "", bg: "10211cf2", border: "c8a964e0", fontColor: "f3e5c0", radius: 999, shadow: 8);
+        gearButton = buttons["gear"];
+        lastGearVisible = gearButton.Visible;
         if (silentAvatarTexture != null)
         {
             gearAvatar = new TextureRect
@@ -82,7 +98,7 @@ public partial class TouchShortcuts : CanvasLayer
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
                 MouseFilter = Control.MouseFilterEnum.Ignore,
             };
-            buttons["gear"].AddChild(gearAvatar);
+            gearButton.AddChild(gearAvatar);
         }
         AddStyledButton("toggleHide", "隐藏", bg: "14201de6", border: "7aa88fcc", fontColor: "d8efe2", radius: 14, shadow: 4);
 
@@ -119,16 +135,30 @@ public partial class TouchShortcuts : CanvasLayer
                 radius: 12,
                 shadow: 3);
         }
+        Viewport viewport = GetViewport();
+        ApplyGraphicsPreferences(viewport as Window, perfRender, highRefresh);
         Reveal();
         Relayout();
-        if (GetViewport() is Window window)
+        viewport.SizeChanged += OnViewportSizeChanged;
+        if (viewport is Window window)
             window.FocusExited += ResetPointers;
     }
 
     public override void _ExitTree()
     {
-        if (GetViewport() is Window window)
-            window.FocusExited -= ResetPointers;
+        Viewport? viewport = GetViewport();
+        if (viewport != null)
+        {
+            viewport.SizeChanged -= OnViewportSizeChanged;
+            if (viewport is Window window)
+                window.FocusExited -= ResetPointers;
+        }
+    }
+
+    private void OnViewportSizeChanged()
+    {
+        if (lastViewportSize != GetViewport().GetVisibleRect().Size)
+            Relayout();
     }
 
     private void LoadThemeTextures()
@@ -211,6 +241,68 @@ public partial class TouchShortcuts : CanvasLayer
         autoHide = true;
         shortcutsHidden = false;
         showModHotkeys = false;
+        perfRender = OperatingSystem.IsIOS();
+        highRefresh = false;
+    }
+
+    private void SyncActiveGraphicsOptions()
+    {
+        activePerfRender = perfRender;
+        activeHighRefresh = highRefresh;
+        graphicsOptionsLoaded = true;
+    }
+
+    internal static void ApplySavedGraphicsPreferences(Window? window)
+    {
+        if (!graphicsOptionsLoaded)
+        {
+            activePerfRender = OperatingSystem.IsIOS();
+            activeHighRefresh = false;
+            using var file = new ConfigFile();
+            if (file.Load(SettingsPath) == Error.Ok)
+            {
+                activePerfRender = file.GetValue("options", "perf_render", OperatingSystem.IsIOS()).AsBool();
+                activeHighRefresh = file.GetValue("options", "fps_mode", 60).AsInt32() >= 120;
+            }
+            graphicsOptionsLoaded = true;
+        }
+        ApplyGraphicsPreferences(window, activePerfRender, activeHighRefresh);
+    }
+
+    private static void ApplyGraphicsPreferences(Window? window, bool usePerfRender, bool useHighRefresh)
+    {
+        if (window != null && GodotObject.IsInstanceValid(window))
+        {
+            Window.ContentScaleModeEnum desiredMode = usePerfRender
+                ? Window.ContentScaleModeEnum.Viewport
+                : Window.ContentScaleModeEnum.CanvasItems;
+            if (window.ContentScaleMode != desiredMode)
+                window.ContentScaleMode = desiredMode;
+        }
+
+        int targetFps = useHighRefresh ? 120 : 60;
+        Engine.MaxFps = targetFps;
+        if (OperatingSystem.IsIOS())
+        {
+            DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Enabled);
+            TrySetNativePreferredFps(targetFps);
+        }
+    }
+
+    private static void TrySetNativePreferredFps(int fps)
+    {
+        try
+        {
+            NativeSetPreferredFps(fps);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            // Older bridge dylib without dynamic CADisplayLink FPS sync.
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[StS2Mono] sts2mono_set_preferred_fps({fps}) failed: {ex.Message}");
+        }
     }
 
     private void LoadSettings()
@@ -230,6 +322,8 @@ public partial class TouchShortcuts : CanvasLayer
         shortcutsHidden = file.GetValue("options", "shortcuts_hidden", false).AsBool();
         showModHotkeys = file.GetValue("options", "mod_hotkeys", false).AsBool();
         CombatAssetWarmup.Enabled = file.GetValue("options", "combat_warmup", true).AsBool();
+        perfRender = file.GetValue("options", "perf_render", OperatingSystem.IsIOS()).AsBool();
+        highRefresh = file.GetValue("options", "fps_mode", 60).AsInt32() >= 120;
     }
 
     private static float ReadRange(ConfigFile file, string id, string field, float fallback, float min, float max)
@@ -251,11 +345,18 @@ public partial class TouchShortcuts : CanvasLayer
         file.SetValue("options", "shortcuts_hidden", shortcutsHidden);
         file.SetValue("options", "mod_hotkeys", showModHotkeys);
         file.SetValue("options", "combat_warmup", CombatAssetWarmup.Enabled);
+        file.SetValue("options", "perf_render", perfRender);
+        file.SetValue("options", "fps_mode", highRefresh ? 120 : 60);
         if (file.Save(SettingsPath) != Error.Ok)
             GD.PushWarning("[StS2Mono] Touch settings could not be saved");
     }
 
-    private void Reveal() => gearDeadline = Time.GetTicksMsec() + 3000;
+    private void Reveal()
+    {
+        gearDeadline = Time.GetTicksMsec() + 3000;
+        if (gearButton != null)
+            UpdateGearVisibility();
+    }
 
     private void ResetPointers()
     {
@@ -269,15 +370,21 @@ public partial class TouchShortcuts : CanvasLayer
 
     public override void _Process(double delta)
     {
-        if (lastViewportSize != GetViewport().GetVisibleRect().Size)
-            Relayout();
         UpdateGearVisibility();
     }
 
     private void UpdateGearVisibility()
     {
         bool gearShown = !usingController && !editing && (!autoHide || Time.GetTicksMsec() < gearDeadline);
-        buttons["gear"].Visible = gearShown;
+        if (gearButton != null && lastGearVisible != gearShown)
+        {
+            lastGearVisible = gearShown;
+            gearButton.Visible = gearShown;
+        }
+        // Only tick _Process while the auto-hide countdown is actively counting down.
+        bool needCountdown = autoHide && !usingController && !editing && gearShown;
+        if (IsProcessing() != needCountdown)
+            SetProcess(needCountdown);
     }
 
     private void Relayout()
@@ -363,6 +470,8 @@ public partial class TouchShortcuts : CanvasLayer
         buttons["auto"].Text = autoHide ? "头像自动隐藏 ✓" : "头像自动隐藏 ×";
         buttons["warm"].Text = CombatAssetWarmup.Enabled ? "战斗预载 ✓" : "战斗预载 ×";
         buttons["hotkeys"].Text = showModHotkeys ? "模组快捷键栏 ✓" : "模组快捷键栏 ×";
+        buttons["perfRender"].Text = perfRender ? "性能渲染 ✓" : "性能渲染 ×";
+        buttons["fpsMode"].Text = highRefresh ? "帧率: 120" : "帧率: 60";
         for (int i = 0; i < MenuItems.Length; i++)
         {
             Button button = buttons[MenuItems[i].Id];
@@ -529,6 +638,16 @@ public partial class TouchShortcuts : CanvasLayer
             case "auto": autoHide = !autoHide; break;
             case "warm": CombatAssetWarmup.Enabled = !CombatAssetWarmup.Enabled; break;
             case "hotkeys": showModHotkeys = !showModHotkeys; break;
+            case "perfRender":
+                perfRender = !perfRender;
+                SyncActiveGraphicsOptions();
+                ApplyGraphicsPreferences(GetViewport() as Window, perfRender, highRefresh);
+                break;
+            case "fpsMode":
+                highRefresh = !highRefresh;
+                SyncActiveGraphicsOptions();
+                ApplyGraphicsPreferences(GetViewport() as Window, perfRender, highRefresh);
+                break;
             case "workshop":
                 editing = false;
                 Reveal();
@@ -536,7 +655,11 @@ public partial class TouchShortcuts : CanvasLayer
                 Relayout();
                 Callable.From(() => WorkshopBridge.TryOpenWorkshopUI(WorkshopBridge.TabMods)).CallDeferred();
                 return;
-            case "default": Defaults(); break;
+            case "default":
+                Defaults();
+                SyncActiveGraphicsOptions();
+                ApplyGraphicsPreferences(GetViewport() as Window, perfRender, highRefresh);
+                break;
             default: return;
         }
         SaveSettings();

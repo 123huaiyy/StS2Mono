@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
@@ -16,20 +17,42 @@ namespace StS2Mono.GameFixes;
 // (and seeded picks from those lists) sees on CoreCLR.
 public static class ModelDbFixes
 {
+    static class LoadedCache<T> where T : AbstractModel
+    {
+        public static bool Ready;
+    }
+
     static readonly Dictionary<ModelId, AbstractModel> ContentById =
         (Dictionary<ModelId, AbstractModel>)(typeof(ModelDb).GetField("_contentById", BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null)
             ?? throw new MissingFieldException(nameof(ModelDb), "_contentById"));
 
+    static readonly ConcurrentDictionary<RuntimeTypeHandle, byte> LoadedTypes = new();
+
     static bool _initializing;
     static bool _initialized;
 
+    // Fast path for ModelDb.Get<T>(): 1 static bool load once the model is verified in ContentById.
+    public static void EnsureLoaded<T>() where T : AbstractModel
+    {
+        if (LoadedCache<T>.Ready)
+            return;
+        if (EnsureLoaded(typeof(T)))
+            LoadedCache<T>.Ready = true;
+    }
+
     public static bool EnsureLoaded(Type type)
     {
+        RuntimeTypeHandle handle = type.TypeHandle;
+        if (LoadedTypes.ContainsKey(handle))
+            return true;
         if (type.IsAbstract || !type.IsSubclassOf(typeof(AbstractModel)))
             return false;
         ModelId id = ModelDb.GetId(type);
         if (ContentById.ContainsKey(id))
+        {
+            LoadedTypes.TryAdd(handle, 0);
             return true;
+        }
         AbstractModel model;
         try
         {
@@ -43,6 +66,7 @@ public static class ModelDbFixes
         // The static constructors that creating it ran may have registered it already;
         // the first instance stays, since those constructors keep references to it.
         ContentById.TryAdd(id, model);
+        LoadedTypes.TryAdd(handle, 0);
         if (!_initializing)
             Log.Warn($"[StS2Mono] ModelDb created missing model {id} on demand");
         return true;
@@ -62,9 +86,13 @@ public static class ModelDbFixes
             {
                 ModelId id = ModelDb.GetId(type);
                 if (ContentById.ContainsKey(id))
+                {
+                    LoadedTypes.TryAdd(type.TypeHandle, 0);
                     continue;
+                }
                 var model = (AbstractModel)Activator.CreateInstance(type)!;
                 ContentById.TryAdd(id, model);
+                LoadedTypes.TryAdd(type.TypeHandle, 0);
             }
         }
         finally

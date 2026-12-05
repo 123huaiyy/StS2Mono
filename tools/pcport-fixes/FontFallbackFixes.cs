@@ -9,6 +9,10 @@ public static class FontFallbackFixes
     private static readonly StringName DefaultFontName = "font";
     private static readonly StringName[] RichTextFontNames =
         ["normal_font", "bold_font", "italics_font", "bold_italics_font", "mono_font"];
+    private static readonly HashSet<ulong> ProcessedFontIds = new();
+    private static readonly Queue<Control> PendingControls = new();
+    private static Callable? flushCallable;
+    private static bool flushScheduled;
     private static Font? chineseFont;
     private static SystemFont? systemFont;
     private static bool initialized;
@@ -20,7 +24,12 @@ public static class FontFallbackFixes
 
         SceneTree tree = game.GetTree();
         tree.NodeAdded += OnNodeAdded;
-        game.TreeExiting += () => tree.NodeAdded -= OnNodeAdded;
+        game.TreeExiting += () =>
+        {
+            tree.NodeAdded -= OnNodeAdded;
+            PendingControls.Clear();
+            flushScheduled = false;
+        };
     }
 
     public static void ApplyToThemeFont(Control control, StringName fontName)
@@ -34,12 +43,24 @@ public static class FontFallbackFixes
         if (node is not (Label or RichTextLabel or Button))
             return;
 
-        var control = (Control)node;
-        // A mod can set its font while the scene is becoming ready.
-        Callable.From(() =>
+        // Batch newly added controls into a single deferred flush per frame (zero per-node closures).
+        PendingControls.Enqueue((Control)node);
+        if (!flushScheduled)
         {
+            flushScheduled = true;
+            flushCallable ??= Callable.From(FlushPendingControls);
+            flushCallable.Value.CallDeferred();
+        }
+    }
+
+    private static void FlushPendingControls()
+    {
+        flushScheduled = false;
+        while (PendingControls.Count > 0)
+        {
+            Control control = PendingControls.Dequeue();
             if (!GodotObject.IsInstanceValid(control) || !control.IsInsideTree())
-                return;
+                continue;
 
             if (control is RichTextLabel)
             {
@@ -47,13 +68,19 @@ public static class FontFallbackFixes
                     AddFallbacks(control.GetThemeFont(fontName));
             }
             else
+            {
                 AddFallbacks(control.GetThemeFont(DefaultFontName));
-        }).CallDeferred();
+            }
+        }
     }
 
     private static void AddFallbacks(Font? font)
     {
         if (font is null)
+            return;
+
+        ulong fontId = font.GetInstanceId();
+        if (initialized && ProcessedFontIds.Contains(fontId))
             return;
 
         if (!initialized)
@@ -69,6 +96,12 @@ public static class FontFallbackFixes
 
         // These fonts terminate the fallback chain. A font variation of either
         // one already has its base font's glyphs.
+        if (font == chineseFont || font == systemFont)
+        {
+            MarkProcessed(fontId);
+            return;
+        }
+
         Font baseFont = font;
         Array<Font> existing = font.Fallbacks;
         while (baseFont is FontVariation { BaseFont: { } parent })
@@ -78,13 +111,13 @@ public static class FontFallbackFixes
                 existing = baseFont.Fallbacks;
         }
 
-        if (font == chineseFont || font == systemFont)
-            return;
-
         bool addChinese = chineseFont is { } && baseFont != chineseFont && !existing.Contains(chineseFont);
         bool addSystem = systemFont is { } && baseFont != systemFont && !existing.Contains(systemFont);
         if (!addChinese && !addSystem)
+        {
+            MarkProcessed(fontId);
             return;
+        }
 
         var updated = new Array<Font>(existing);
         if (addChinese)
@@ -92,5 +125,13 @@ public static class FontFallbackFixes
         if (addSystem)
             updated.Add(systemFont!);
         font.Fallbacks = updated;
+        MarkProcessed(fontId);
+    }
+
+    private static void MarkProcessed(ulong fontId)
+    {
+        if (ProcessedFontIds.Count >= 4096)
+            ProcessedFontIds.Clear();
+        ProcessedFontIds.Add(fontId);
     }
 }

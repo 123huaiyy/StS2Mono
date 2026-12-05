@@ -87,9 +87,9 @@ if (sentry.ReturnType.MetadataType != MetadataType.Void)
 Replace(sentry, il => il.Emit(OpCodes.Ret));
 
 TypeDefinition fixesType = fixes.GetType("StS2Mono.GameFixes.ModelDbFixes") ?? throw new InvalidOperationException("ModelDbFixes not found");
-MethodReference ensureLoaded = module.ImportReference(fixesType.Methods.Single(m => m.Name == "EnsureLoaded"));
+MethodReference ensureLoadedByType = module.ImportReference(fixesType.Methods.Single(m => m.Name == "EnsureLoaded" && !m.HasGenericParameters && m.Parameters.Count == 1));
+MethodReference ensureLoadedGenericDef = module.ImportReference(fixesType.Methods.Single(m => m.Name == "EnsureLoaded" && m.HasGenericParameters && m.Parameters.Count == 0));
 MethodReference fixedInit = module.ImportReference(fixesType.Methods.Single(m => m.Name == "Init"));
-MethodReference typeFromHandle = TypeFromHandle(module);
 TypeDefinition modelDb = module.GetType("MegaCrit.Sts2.Core.Models.ModelDb") ?? throw new InvalidOperationException("ModelDb not found");
 
 MethodDefinition init = modelDb.Methods.Single(m => m.Name == "Init" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Type[]");
@@ -101,18 +101,17 @@ Replace(init, il =>
 });
 
 MethodDefinition getOfT = modelDb.Methods.Single(m => m.Name == "Get" && m.HasGenericParameters && m.Parameters.Count == 0);
+var ensureLoadedOfT = new GenericInstanceMethod(ensureLoadedGenericDef);
+ensureLoadedOfT.GenericArguments.Add(getOfT.GenericParameters[0]);
 Prepend(getOfT, il => new[]
 {
-    il.Create(OpCodes.Ldtoken, getOfT.GenericParameters[0]),
-    il.Create(OpCodes.Call, typeFromHandle),
-    il.Create(OpCodes.Call, ensureLoaded),
-    il.Create(OpCodes.Pop),
+    il.Create(OpCodes.Call, ensureLoadedOfT),
 });
 MethodDefinition getByType = modelDb.Methods.Single(m => m.Name == "Get" && !m.HasGenericParameters && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Type");
 Prepend(getByType, il => new[]
 {
     il.Create(OpCodes.Ldarg_0),
-    il.Create(OpCodes.Call, ensureLoaded),
+    il.Create(OpCodes.Call, ensureLoadedByType),
     il.Create(OpCodes.Pop),
 });
 
@@ -296,6 +295,17 @@ Prepend(ready, il => new[]
     il.Create(OpCodes.Ldarg_0),
     il.Create(OpCodes.Call, GameFix("TouchInputFixes", "Initialize")),
 });
+MethodDefinition initGfx = game.Methods.Single(m => m.Name == "InitializeGraphicsPreferences" && m.Parameters.Count == 0);
+ILProcessor gfxIl = initGfx.Body.GetILProcessor();
+MethodReference applyGfx = GameFix("TouchInputFixes", "ApplyGraphicsPreferences");
+foreach (Instruction exit in initGfx.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToArray())
+{
+    exit.OpCode = OpCodes.Ldarg_0;
+    Instruction callApply = gfxIl.Create(OpCodes.Call, applyGfx);
+    gfxIl.InsertAfter(exit, callApply);
+    gfxIl.InsertAfter(callApply, gfxIl.Create(OpCodes.Ret));
+}
+Console.WriteLine("  NGame.InitializeGraphicsPreferences: apply iOS MSAA/render-scale/ProMotion FPS preferences");
 Prepend(inputEvent, il => new[]
 {
     il.Create(OpCodes.Ldarg_0),
@@ -319,18 +329,6 @@ void WriteResult()
 {
     module.Write(output, new WriterParameters { WriteSymbols = hasPdb });
     Console.WriteLine($"written to {output}");
-}
-
-// Type.GetTypeFromHandle, as the game's own typeof() expressions reference it.
-static MethodReference TypeFromHandle(ModuleDefinition module)
-{
-    foreach (TypeDefinition type in module.GetTypes())
-        foreach (MethodDefinition method in type.Methods.Where(m => m.HasBody))
-            foreach (Instruction instruction in method.Body.Instructions)
-                if (instruction.Operand is MethodReference { Name: "GetTypeFromHandle" } reference
-                    && reference.DeclaringType.FullName == "System.Type")
-                    return reference;
-    throw new InvalidOperationException("no typeof() in the module to copy Type.GetTypeFromHandle from");
 }
 
 // Task.FromResult<bool>, reusing the game's own reference to it when it has one.

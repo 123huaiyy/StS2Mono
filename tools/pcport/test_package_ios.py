@@ -189,6 +189,88 @@ class PackageIosTest(unittest.TestCase):
                 extracted_plist = plistlib.loads((extract_dir / APP / "Info.plist").read_bytes())
                 self.assertEqual(extracted_plist["CFBundleIdentifier"], "cv.o.sts2.v0114")
 
+    def test_write_pack_astc_replacement_and_project_binary_tuning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = b"ECFG" + struct.pack("<I", 0)
+            bc_name = ".godot/imported/hero.png-0123456789abcdef.bptc.ctex"
+            s3tc_name = ".godot/imported/bg.png-fedcba9876543210.s3tc.ctex"
+            imp1 = (
+                '[remap]\n\nimporter="texture"\ntype="CompressedTexture2D"\n'
+                f'path.bptc="res://{bc_name}"\n'
+            ).encode("utf-8")
+            imp2 = (
+                '[remap]\n\nimporter="texture"\ntype="CompressedTexture2D"\n'
+                f'path.s3tc="res://{s3tc_name}"\n'
+            ).encode("utf-8")
+
+            entries_data = [
+                ("project.binary", project),
+                (bc_name, b"OLD_BPTC_PAYLOAD" * 8),
+                (s3tc_name, b"OLD_S3TC_PAYLOAD" * 8),
+                ("images/hero.png.import", imp1),
+                ("images/bg.png.import", imp2),
+                ("keep.bin", b"UNCHANGED_BYTES"),
+            ]
+            file_base = 112
+            body = bytearray()
+            index_entries = []
+            for name, payload in entries_data:
+                body += bytes(-len(body) % 16)
+                offset = len(body)
+                body += payload
+                index_entries.append((name, offset, len(payload), hashlib.md5(payload).digest(), 0))
+            index_offset = file_base + len(body)
+            header = PACK_HEADER.pack(b"GDPC", 3, 4, 5, 1, 2, file_base, index_offset)
+            directory = bytearray(struct.pack("<I", len(index_entries)))
+            for name, offset, size, digest, flags in index_entries:
+                label = name.encode("utf-8")
+                label += bytes(-len(label) % 4)
+                directory += struct.pack("<I", len(label)) + label + PACK_ENTRY.pack(offset, size, digest, flags)
+            src_pack = io.BytesIO(header.ljust(file_base, b"\0") + bytes(body) + bytes(directory))
+
+            astc1 = root / "hero.astc.ctex"
+            astc2 = root / "bg.astc.ctex"
+            astc1.write_bytes(b"GST2_ASTC_HERO_DATA")
+            astc2.write_bytes(b"GST2_ASTC_BG_DATA")
+
+            out_pack = io.BytesIO()
+            write_pack(
+                src_pack,
+                out_pack,
+                b'{"version":"v0.114.0"}',
+                astc_map={bc_name: astc1, s3tc_name: astc2},
+            )
+
+            out_pack.seek(0)
+            _, out_base, _, out_entries = read_pack_index(out_pack)
+            self.assertNotIn(bc_name, out_entries)
+            self.assertNotIn(s3tc_name, out_entries)
+            self.assertIn(".godot/imported/hero.png-0123456789abcdef.astc.ctex", out_entries)
+            self.assertIn(".godot/imported/bg.png-fedcba9876543210.astc.ctex", out_entries)
+            self.assertIn(MONO_PUBLISH_MANIFEST, out_entries)
+
+            off, sz, digest, _ = out_entries["images/hero.png.import"]
+            out_pack.seek(out_base + off)
+            rewritten_imp1 = out_pack.read(sz)
+            self.assertEqual(hashlib.md5(rewritten_imp1).digest(), digest)
+            self.assertIn(b'path.astc="res://.godot/imported/hero.png-0123456789abcdef.astc.ctex"', rewritten_imp1)
+            self.assertNotIn(b"path.bptc=", rewritten_imp1)
+
+            off, sz, digest, _ = out_entries[".godot/imported/hero.png-0123456789abcdef.astc.ctex"]
+            out_pack.seek(out_base + off)
+            self.assertEqual(out_pack.read(sz), b"GST2_ASTC_HERO_DATA")
+
+            off, sz, digest, _ = out_entries["keep.bin"]
+            out_pack.seek(out_base + off)
+            self.assertEqual(out_pack.read(sz), b"UNCHANGED_BYTES")
+
+            off, sz, _, _ = out_entries["project.binary"]
+            out_pack.seek(out_base + off)
+            proj = out_pack.read(sz)
+            self.assertIn(b"debug/settings/gdscript/always_track_call_stacks", proj)
+            self.assertIn(b"application/run/flush_stdout_on_print", proj)
+
 
 if __name__ == "__main__":
     unittest.main()

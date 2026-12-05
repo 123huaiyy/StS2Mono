@@ -14,13 +14,25 @@ public static class TouchInputFixes
             return;
 
         // Keep Godot's viewport coordinates and regular mouse/controller handling.
+        // Coalesce high-frequency 120Hz+ drag/motion events per frame to avoid UI input storms.
         Input.EmulateMouseFromTouch = true;
-        Input.UseAccumulatedInput = false;
-        game.GetTree().Root.FocusExited += ActiveTouches.Clear;
+        Input.UseAccumulatedInput = true;
         var window = game.GetTree().Root;
+        window.FocusExited += ActiveTouches.Clear;
+        RenderingServer.ViewportSetMsaa2D(window.GetViewportRid(), RenderingServer.ViewportMsaa.Disabled);
         var shortcuts = new TouchShortcuts();
         game.TreeExiting += shortcuts.QueueFree;
         Callable.From(() => window.AddChild(shortcuts)).CallDeferred();
+    }
+
+    public static void ApplyGraphicsPreferences(NGame game)
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+
+        Window window = game.GetTree().Root;
+        RenderingServer.ViewportSetMsaa2D(window.GetViewportRid(), RenderingServer.ViewportMsaa.Disabled);
+        TouchShortcuts.ApplySavedGraphicsPreferences(window);
     }
 
     public static void ObserveTouch(NGame game, InputEvent input)
