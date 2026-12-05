@@ -59,11 +59,12 @@ private final class StS2LandscapeHostingController<Content: View>: UIHostingCont
     override var prefersStatusBarHidden: Bool { true }
 }
 
-// MARK: - Root Hub (Tab 0: Mod Manager, Tab 1: Steam Workshop)
+// MARK: - Root Hub (Tab 0: Mod Manager, Tab 1: Steam Workshop, Tab 2: Steam Cloud Saves)
 
 private enum HubTab: Int {
     case mods = 0
     case workshop = 1
+    case cloudSaves = 2
 }
 
 private enum WorkshopRoute: Hashable {
@@ -78,20 +79,27 @@ struct StS2ModHubRootView: View {
     @ObservedObject private var modManager = StS2ModManagerModel.shared
     @ObservedObject private var steam = StS2SteamAccount.shared
     @ObservedObject private var workshop = StS2WorkshopModel.shared
+    @ObservedObject private var cloudSync = StS2CloudSyncModel.shared
 
     init(initialTab: Int, close: @escaping () -> Void) {
         self.close = close
-        _tab = State(initialValue: initialTab == 1 ? .workshop : .mods)
+        switch initialTab {
+        case 1: _tab = State(initialValue: .workshop)
+        case 2: _tab = State(initialValue: .cloudSaves)
+        default: _tab = State(initialValue: .mods)
+        }
     }
 
     var body: some View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
                 headerBar
-                if modManager.hasPendingRestart {
+                if cloudSync.hasPendingRestart || modManager.hasPendingRestart {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.clockwise.circle.fill")
-                        Text("模组变更已保存，完全退出并重新启动游戏后生效。")
+                        Text(cloudSync.hasPendingRestart
+                             ? "云存档已写入本地，请立即完全退出并重启游戏生效（请勿继续当前对局以免覆盖）。"
+                             : "模组变更已保存，完全退出并重新启动游戏后生效。")
                             .font(.footnote.weight(.medium))
                         Spacer()
                     }
@@ -111,7 +119,8 @@ struct StS2ModHubRootView: View {
                     .background(Color.blue.opacity(0.18))
                 }
                 Group {
-                    if tab == .mods {
+                    switch tab {
+                    case .mods:
                         StS2ModManagerTabView(
                             openWorkshop: { tab = .workshop },
                             openWorkshopItem: { wid, title in
@@ -120,10 +129,12 @@ struct StS2ModHubRootView: View {
                                 path.append(.details(target))
                             }
                         )
-                    } else {
+                    case .workshop:
                         StS2WorkshopTabView(openDetails: { item in
                             path.append(.details(item))
                         })
+                    case .cloudSaves:
+                        StS2CloudSyncTabView()
                     }
                 }
             }
@@ -145,7 +156,10 @@ struct StS2ModHubRootView: View {
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(true)
-        .onAppear { modManager.reload() }
+        .onAppear {
+            modManager.reload()
+            cloudSync.reloadLocalOnly()
+        }
     }
 
     private var headerBar: some View {
@@ -160,11 +174,12 @@ struct StS2ModHubRootView: View {
             .buttonStyle(.plain)
 
             Picker("视图", selection: $tab) {
-                Text("模组管理 (\(modManager.mods.count))").tag(HubTab.mods)
-                Text("Steam 创意工坊").tag(HubTab.workshop)
+                Text("模组 (\(modManager.mods.count))").tag(HubTab.mods)
+                Text("创意工坊").tag(HubTab.workshop)
+                Text("Steam 云存档").tag(HubTab.cloudSaves)
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 360)
+            .frame(maxWidth: 440)
 
             Spacer()
 
@@ -172,6 +187,12 @@ struct StS2ModHubRootView: View {
                 modManager.reload()
                 if tab == .workshop && steam.workshopReady {
                     Task { await workshop.refresh() }
+                } else if tab == .cloudSaves {
+                    if steam.workshopReady {
+                        Task { await cloudSync.refresh() }
+                    } else {
+                        cloudSync.reloadLocalOnly()
+                    }
                 } else if tab == .mods {
                     workshop.resetPreviewFetchAttempts()
                     let ids = modManager.mods.compactMap(\.workshopID)
@@ -184,6 +205,7 @@ struct StS2ModHubRootView: View {
                     .frame(minWidth: 36, minHeight: 36)
             }
             .buttonStyle(.plain)
+            .disabled(tab == .cloudSaves && cloudSync.isBusy)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -2005,5 +2027,420 @@ private struct StS2WorkshopDetailsView: View {
             guard targetItem.id == item.id else { return }
             commentsError = (error as? LocalizedError)?.errorDescription ?? SteamSignIn.message(error)
         }
+    }
+}
+
+// MARK: - Tab 3: Steam Cloud Save Sync (AppID 2868840)
+
+private func formatCloudTimestamp(_ unixSeconds: UInt64) -> String {
+    guard unixSeconds > 0 else { return "—" }
+    return WorkshopDateFormatters.comment.string(from: Date(timeIntervalSince1970: TimeInterval(unixSeconds)))
+}
+
+private struct StS2CloudSyncTabView: View {
+    @ObservedObject private var steam = StS2SteamAccount.shared
+    @ObservedObject private var cloud = StS2CloudSyncModel.shared
+    @State private var showSignIn = false
+    @State private var scope: CloudSyncScope = .all
+    @State private var confirmPull = false
+    @State private var confirmPush = false
+    @State private var backupToRestore: SaveBackupSnapshot?
+    @State private var showVanillaHistory = false
+    @State private var showModdedHistory = false
+
+    private var scopedEntries: [CloudFileEntry] {
+        cloud.entries.filter { $0.matches(scope: scope) }
+    }
+
+    private var vanillaCore: [CloudFileEntry] {
+        scopedEntries.filter { !$0.isModded && !$0.isHistoryRun }
+    }
+
+    private var vanillaHistory: [CloudFileEntry] {
+        scopedEntries.filter { !$0.isModded && $0.isHistoryRun }
+    }
+
+    private var moddedCore: [CloudFileEntry] {
+        scopedEntries.filter { $0.isModded && !$0.isHistoryRun }
+    }
+
+    private var moddedHistory: [CloudFileEntry] {
+        scopedEntries.filter { $0.isModded && $0.isHistoryRun }
+    }
+
+    var body: some View {
+        List {
+            accountSection
+
+            if steam.workshopReady {
+                syncControlsSection
+                if !vanillaCore.isEmpty || !vanillaHistory.isEmpty {
+                    saveCategorySection(
+                        title: "原版存档（Vanilla）",
+                        core: vanillaCore,
+                        history: vanillaHistory,
+                        expandHistory: $showVanillaHistory
+                    )
+                }
+                if !moddedCore.isEmpty || !moddedHistory.isEmpty {
+                    saveCategorySection(
+                        title: "模组存档（Modded）",
+                        core: moddedCore,
+                        history: moddedHistory,
+                        expandHistory: $showModdedHistory
+                    )
+                }
+                if !cloud.loading && scopedEntries.isEmpty {
+                    Section("存档比对") {
+                        Text("当前范围下未检测到本地或 Steam 云端存档。进入游戏新建存档或点击右上角刷新后即可查看。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if !cloud.backups.isEmpty {
+                backupsSection
+            }
+        }
+        .task(id: "\(steam.signedIn)-\(SteamSignIn.accountName ?? "")") {
+            cloud.reloadLocalOnly()
+            if steam.signedIn {
+                await steam.authorizeSlayTheSpire2()
+                if steam.workshopReady {
+                    await cloud.refresh()
+                }
+            }
+        }
+        .sheet(isPresented: $showSignIn) {
+            SteamSignInView()
+        }
+        .alert("从 Steam 云端拉取存档？", isPresented: $confirmPull) {
+            Button("取消", role: .cancel) {}
+            Button("自动备份并拉取", role: .destructive) {
+                cloud.pullFromCloud(scope: scope)
+            }
+        } message: {
+            Text("将使用 PC Steam 云存档覆盖本地「\(scope.title)」中的差异文件。操作前会自动把当前手机存档备份到本地，拉取完成后请立即完全退出并重启游戏。")
+        }
+        .alert("上传本地存档到 Steam 云端？", isPresented: $confirmPush) {
+            Button("取消", role: .cancel) {}
+            Button("确认上传") {
+                cloud.pushToCloud(scope: scope)
+            }
+        } message: {
+            Text("将把手机本地「\(scope.title)」中的变更文件上传到 Steam 官方云存档（AppID 2868840），PC Steam 启动时会自动同步。建议先在游戏内退回主菜单确保最新进度已保存。")
+        }
+        .alert("恢复本地存档备份？", isPresented: Binding(
+            get: { backupToRestore != nil },
+            set: { if !$0 { backupToRestore = nil } }
+        )) {
+            Button("取消", role: .cancel) { backupToRestore = nil }
+            Button("确认恢复", role: .destructive) {
+                if let snap = backupToRestore {
+                    backupToRestore = nil
+                    cloud.restoreBackup(snap)
+                }
+            }
+        } message: {
+            if let snap = backupToRestore {
+                Text("将把本地存档回滚到 \(WorkshopDateFormatters.comment.string(from: snap.createdAt)) 的备份（共 \(snap.fileCount) 个文件）。当前状态也会先自动备份一份。")
+            }
+        }
+        .alert("Steam 云存档", isPresented: Binding(
+            get: { cloud.error != nil },
+            set: { if !$0 { cloud.error = nil } }
+        )) {
+            Button("好", role: .cancel) { cloud.error = nil }
+        } message: {
+            Text(cloud.error ?? "")
+        }
+    }
+
+    private var accountSection: some View {
+        Section {
+            if steam.signedIn {
+                HStack {
+                    Label(SteamSignIn.accountName ?? "Steam 账号", systemImage: "icloud.fill")
+                        .font(.body.weight(.semibold))
+                    Spacer()
+                    if cloud.changeNumber > 0 {
+                        Text("变更号 #\(cloud.changeNumber)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if steam.checkingLicense {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在验证《杀戮尖塔2》正版许可…")
+                    }
+                } else if steam.workshopReady {
+                    Label("已连接官方 Steam 云存档（AppID 2868840）", systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                    if let quota = cloud.quota, quota.maxNumBytes > 0 {
+                        let ratio = min(Double(quota.existingBytes) / Double(max(quota.maxNumBytes, 1)), 1.0)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("云空间配额：\(formatBytes(quota.existingBytes)) / \(formatBytes(quota.maxNumBytes))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(quota.existingFiles) / \(quota.maxNumFiles) 个文件")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            ProgressView(value: ratio)
+                                .tint(.cyan)
+                        }
+                    }
+                } else {
+                    Button("验证《杀戮尖塔2》正版许可") {
+                        Task {
+                            await steam.authorizeSlayTheSpire2()
+                            if steam.workshopReady {
+                                await cloud.refresh()
+                            }
+                        }
+                    }
+                }
+            } else {
+                Button {
+                    showSignIn = true
+                } label: {
+                    Label("登录 Steam 账号以启用云存档同步", systemImage: "person.badge.key.fill")
+                }
+            }
+
+            if let err = steam.licenseError {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("Steam 云存档连接")
+        } footer: {
+            Text("与 PC Steam / Steam Deck 官方云存档（AppID 2868840）完全互通。原版存档与模组存档（modded/）独立同步；画质/分辨率设置 settings.save 自动保持各设备独立，不会互相覆盖。")
+        }
+    }
+
+    private var syncControlsSection: some View {
+        let syncedCount = scopedEntries.filter { $0.status == .synced }.count
+        let downCount = scopedEntries.filter { $0.status == .cloudOnly || $0.status == .cloudNewer }.count
+        let upCount = scopedEntries.filter { $0.status == .localOnly || $0.status == .localNewer }.count
+        let conflictCount = scopedEntries.filter { $0.status == .conflict }.count
+
+        return Section {
+            HStack(spacing: 10) {
+                Text("同步范围")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("同步范围", selection: $scope) {
+                    ForEach(CloudSyncScope.allCases) { item in
+                        Text(item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 280)
+                .disabled(cloud.isBusy)
+            }
+
+            if cloud.loading && cloud.entries.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在拉取 Steam 云存档目录并校验本地 SHA-1…")
+                        .font(.callout)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    statChip("已同步 \(syncedCount)", color: .green)
+                    if downCount > 0 { statChip("待下载 \(downCount)", color: .cyan) }
+                    if upCount > 0 { statChip("待上传 \(upCount)", color: .orange) }
+                    if conflictCount > 0 { statChip("时间相近 \(conflictCount)", color: .yellow) }
+                    Spacer()
+                    if let refreshed = cloud.lastRefreshedAt {
+                        Text("比对于 \(WorkshopDateFormatters.comment.string(from: refreshed))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if cloud.syncing {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(cloud.progressLabel.isEmpty ? "正在同步…" : cloud.progressLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("取消", role: .destructive) {
+                            cloud.cancelActiveOperation()
+                        }
+                        .font(.caption.bold())
+                    }
+                    ProgressView(value: cloud.progressFraction)
+                        .tint(.green)
+                }
+            }
+
+            if let msg = cloud.lastSyncMessage {
+                Label(msg, systemImage: "info.circle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.cyan)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    cloud.syncSmart(scope: scope)
+                } label: {
+                    Label("智能双向同步", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(cloud.isBusy)
+
+                Button {
+                    confirmPull = true
+                } label: {
+                    Label("从云端拉取", systemImage: "icloud.and.arrow.down")
+                }
+                .buttonStyle(.bordered)
+                .disabled(cloud.isBusy)
+
+                Button {
+                    confirmPush = true
+                } label: {
+                    Label("上传到云端", systemImage: "icloud.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+                .disabled(cloud.isBusy)
+            }
+        } header: {
+            Text("同步操作")
+        } footer: {
+            Text("「智能双向同步」自动按最新修改时间合并双向改动（不会误删文件）；覆盖本地前会自动创建本地备份。上传前建议先在游戏里退回主菜单保存。")
+        }
+    }
+
+    private func saveCategorySection(
+        title: String,
+        core: [CloudFileEntry],
+        history: [CloudFileEntry],
+        expandHistory: Binding<Bool>
+    ) -> some View {
+        Section("\(title)（\(core.count + history.count) 项）") {
+            ForEach(core) { entry in
+                cloudFileRow(entry)
+            }
+
+            if !history.isEmpty {
+                let localHist = history.filter { $0.local != nil }.count
+                let cloudHist = history.filter { $0.cloud != nil }.count
+                let pendingHist = history.filter { $0.status != .synced }.count
+
+                DisclosureGroup(isExpanded: expandHistory) {
+                    ForEach(history) { entry in
+                        cloudFileRow(entry)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("历史战绩记录（\(history.count) 场）")
+                                .font(.subheadline.weight(.medium))
+                            Text("本地 \(localHist) 场 · 云端 \(cloudHist) 场" + (pendingHist > 0 ? " · 待同步 \(pendingHist) 场" : " · 全部已同步"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        statusBadge(
+                            pendingHist == 0 ? "已同步" : "待同步 \(pendingHist)",
+                            color: pendingHist == 0 ? .green : .cyan
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func cloudFileRow(_ entry: CloudFileEntry) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(entry.displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                statusBadge(entry.status.label, color: entry.status.color)
+            }
+            Text(entry.relativePath)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                if let local = entry.local {
+                    Label("本地：\(formatCloudTimestamp(local.modifiedAt)) · \(formatBytes(local.size))", systemImage: "iphone")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Label("本地：无", systemImage: "iphone")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                if let remote = entry.cloud {
+                    let hostNote = remote.machineName.isEmpty ? "" : " · \(remote.machineName)"
+                    Label("云端：\(formatCloudTimestamp(remote.timestamp)) · \(formatBytes(UInt64(remote.rawFileSize)))\(hostNote)", systemImage: "icloud")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Label("云端：无", systemImage: "icloud")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var backupsSection: some View {
+        Section {
+            ForEach(cloud.backups.prefix(5)) { snap in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(WorkshopDateFormatters.comment.string(from: snap.createdAt))
+                            .font(.subheadline.weight(.medium))
+                        Text("\(snap.fileCount) 个存档文件 · \(formatBytes(snap.totalBytes))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("恢复此备份") {
+                        backupToRestore = snap
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(cloud.isBusy)
+                }
+            }
+        } header: {
+            Text("本地自动安全备份（共 \(cloud.backups.count) 份）")
+        } footer: {
+            Text("每次从 Steam 云端覆盖本地存档前都会自动留存快照（最多保留 8 份），可随时一键回滚。")
+        }
+    }
+
+    private func statChip(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.20), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private func statusBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.22), in: Capsule())
+            .foregroundStyle(color)
     }
 }

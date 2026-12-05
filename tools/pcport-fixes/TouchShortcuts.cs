@@ -35,7 +35,7 @@ public partial class TouchShortcuts : CanvasLayer
         ("hideKeys", ""), ("auto", ""),
         ("warm", ""), ("hotkeys", ""),
         ("lowRes", ""), ("fpsMode", ""),
-        ("workshop", "工坊与模组"), ("close", "完成"),
+        ("workshop", "模组与云存档"), ("close", "完成"),
     ];
 
     private sealed class Layout(Vector2 position)

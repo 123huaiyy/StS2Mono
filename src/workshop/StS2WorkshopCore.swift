@@ -247,6 +247,7 @@ final class StS2SteamAccount: ObservableObject {
 
     var workshopReady: Bool { signedIn && workshopSteamApps != nil }
     var workshopAccountID: UInt32 { UInt32(truncatingIfNeeded: session.steamID) }
+    var cellID: UInt32 { session.cellID }
 
     init() {
         signedIn = SteamSignIn.isSignedIn
@@ -272,6 +273,7 @@ final class StS2SteamAccount: ObservableObject {
         verifiedAccount = nil
         licenseError = nil
         StS2WorkshopModel.shared.clearState()
+        StS2CloudSyncModel.shared.clearState()
     }
 
     func authorizeSlayTheSpire2() async {

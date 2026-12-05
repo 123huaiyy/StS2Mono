@@ -77,6 +77,10 @@ enum SteamServiceMethod: String {
     case cloudClientBeginFileUpload = "Cloud.ClientBeginFileUpload#1"
     case cloudClientCommitFileUpload = "Cloud.ClientCommitFileUpload#1"
     case cloudCompleteAppUploadBatch = "Cloud.CompleteAppUploadBatchBlocking#1"
+    /// Deleting a cloud file, checking quota usage, and fetching the per-account client encryption key.
+    case cloudClientDeleteFile = "Cloud.ClientDeleteFile#1"
+    case cloudClientGetAppQuotaUsage = "Cloud.ClientGetAppQuotaUsage#1"
+    case cloudGetClientEncryptionKey = "Cloud.GetClientEncryptionKey#1"
     /// Steam Workshop (SteamWorkshop.swift): the account's subscribed items,
     /// browsing and searching an app's items, item details, subscribing.
     case workshopGetUserFiles = "PublishedFile.GetUserFiles#1"

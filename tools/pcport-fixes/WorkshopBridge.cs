@@ -16,6 +16,7 @@ public static class WorkshopBridge
 
     public const int TabMods = 0;
     public const int TabWorkshop = 1;
+    public const int TabCloud = 2;
 
     public static bool TryOpenWorkshopUI(int initialTab = TabWorkshop)
     {
