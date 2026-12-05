@@ -34,7 +34,7 @@ public partial class TouchShortcuts : CanvasLayer
         ("alphaDown", "提高透明度"), ("alphaUp", "降低透明度"),
         ("hideKeys", ""), ("auto", ""),
         ("warm", ""), ("hotkeys", ""),
-        ("perfRender", ""), ("fpsMode", ""),
+        ("lowRes", ""), ("fpsMode", ""),
         ("workshop", "工坊与模组"), ("close", "完成"),
     ];
 
@@ -45,9 +45,10 @@ public partial class TouchShortcuts : CanvasLayer
         public float Alpha = 0.8f;
     }
 
-    private static bool activePerfRender = OperatingSystem.IsIOS();
+    private static bool activeLowResViewport;
     private static bool activeHighRefresh;
     private static bool graphicsOptionsLoaded;
+    private static int lastAppliedNativeFps = -1;
 
     private readonly Dictionary<string, Layout> keys = new();
     private readonly Dictionary<string, Button> buttons = new();
@@ -67,7 +68,7 @@ public partial class TouchShortcuts : CanvasLayer
     private bool autoHide = true;
     private bool shortcutsHidden;
     private bool showModHotkeys;
-    private bool perfRender = OperatingSystem.IsIOS();
+    private bool lowResViewport;
     private bool highRefresh;
     private bool usingController;
     private bool suppressMouse;
@@ -136,7 +137,7 @@ public partial class TouchShortcuts : CanvasLayer
                 shadow: 3);
         }
         Viewport viewport = GetViewport();
-        ApplyGraphicsPreferences(viewport as Window, perfRender, highRefresh);
+        ApplyGraphicsPreferences(viewport as Window, lowResViewport, highRefresh);
         Reveal();
         Relayout();
         viewport.SizeChanged += OnViewportSizeChanged;
@@ -241,13 +242,13 @@ public partial class TouchShortcuts : CanvasLayer
         autoHide = true;
         shortcutsHidden = false;
         showModHotkeys = false;
-        perfRender = OperatingSystem.IsIOS();
+        lowResViewport = false;
         highRefresh = false;
     }
 
     private void SyncActiveGraphicsOptions()
     {
-        activePerfRender = perfRender;
+        activeLowResViewport = lowResViewport;
         activeHighRefresh = highRefresh;
         graphicsOptionsLoaded = true;
     }
@@ -256,24 +257,26 @@ public partial class TouchShortcuts : CanvasLayer
     {
         if (!graphicsOptionsLoaded)
         {
-            activePerfRender = OperatingSystem.IsIOS();
+            activeLowResViewport = false;
             activeHighRefresh = false;
             using var file = new ConfigFile();
             if (file.Load(SettingsPath) == Error.Ok)
             {
-                activePerfRender = file.GetValue("options", "perf_render", OperatingSystem.IsIOS()).AsBool();
+                activeLowResViewport = file.GetValue("options", "low_res_viewport", false).AsBool();
                 activeHighRefresh = file.GetValue("options", "fps_mode", 60).AsInt32() >= 120;
             }
             graphicsOptionsLoaded = true;
         }
-        ApplyGraphicsPreferences(window, activePerfRender, activeHighRefresh);
+        ApplyGraphicsPreferences(window, activeLowResViewport, activeHighRefresh);
     }
 
-    private static void ApplyGraphicsPreferences(Window? window, bool usePerfRender, bool useHighRefresh)
+    private static void ApplyGraphicsPreferences(Window? window, bool useLowResViewport, bool useHighRefresh)
     {
         if (window != null && GodotObject.IsInstanceValid(window))
         {
-            Window.ContentScaleModeEnum desiredMode = usePerfRender
+            // Default to native CanvasItems so Retina mod textures stay sharp and screen-space /
+            // SubViewport / BackBufferCopy mod VFX never suffer coordinate or resolution mismatch.
+            Window.ContentScaleModeEnum desiredMode = useLowResViewport
                 ? Window.ContentScaleModeEnum.Viewport
                 : Window.ContentScaleModeEnum.CanvasItems;
             if (window.ContentScaleMode != desiredMode)
@@ -285,7 +288,11 @@ public partial class TouchShortcuts : CanvasLayer
         if (OperatingSystem.IsIOS())
         {
             DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Enabled);
-            TrySetNativePreferredFps(targetFps);
+            if (lastAppliedNativeFps != targetFps)
+            {
+                lastAppliedNativeFps = targetFps;
+                TrySetNativePreferredFps(targetFps);
+            }
         }
     }
 
@@ -322,7 +329,8 @@ public partial class TouchShortcuts : CanvasLayer
         shortcutsHidden = file.GetValue("options", "shortcuts_hidden", false).AsBool();
         showModHotkeys = file.GetValue("options", "mod_hotkeys", false).AsBool();
         CombatAssetWarmup.Enabled = file.GetValue("options", "combat_warmup", true).AsBool();
-        perfRender = file.GetValue("options", "perf_render", OperatingSystem.IsIOS()).AsBool();
+        // Intentionally ignore legacy "perf_render" so existing devices auto-migrate back to crisp CanvasItems.
+        lowResViewport = file.GetValue("options", "low_res_viewport", false).AsBool();
         highRefresh = file.GetValue("options", "fps_mode", 60).AsInt32() >= 120;
     }
 
@@ -345,7 +353,7 @@ public partial class TouchShortcuts : CanvasLayer
         file.SetValue("options", "shortcuts_hidden", shortcutsHidden);
         file.SetValue("options", "mod_hotkeys", showModHotkeys);
         file.SetValue("options", "combat_warmup", CombatAssetWarmup.Enabled);
-        file.SetValue("options", "perf_render", perfRender);
+        file.SetValue("options", "low_res_viewport", lowResViewport);
         file.SetValue("options", "fps_mode", highRefresh ? 120 : 60);
         if (file.Save(SettingsPath) != Error.Ok)
             GD.PushWarning("[StS2Mono] Touch settings could not be saved");
@@ -470,7 +478,7 @@ public partial class TouchShortcuts : CanvasLayer
         buttons["auto"].Text = autoHide ? "头像自动隐藏 ✓" : "头像自动隐藏 ×";
         buttons["warm"].Text = CombatAssetWarmup.Enabled ? "战斗预载 ✓" : "战斗预载 ×";
         buttons["hotkeys"].Text = showModHotkeys ? "模组快捷键栏 ✓" : "模组快捷键栏 ×";
-        buttons["perfRender"].Text = perfRender ? "性能渲染 ✓" : "性能渲染 ×";
+        buttons["lowRes"].Text = lowResViewport ? "低分省电 ✓" : "低分省电 ×";
         buttons["fpsMode"].Text = highRefresh ? "帧率: 120" : "帧率: 60";
         for (int i = 0; i < MenuItems.Length; i++)
         {
@@ -638,15 +646,15 @@ public partial class TouchShortcuts : CanvasLayer
             case "auto": autoHide = !autoHide; break;
             case "warm": CombatAssetWarmup.Enabled = !CombatAssetWarmup.Enabled; break;
             case "hotkeys": showModHotkeys = !showModHotkeys; break;
-            case "perfRender":
-                perfRender = !perfRender;
+            case "lowRes":
+                lowResViewport = !lowResViewport;
                 SyncActiveGraphicsOptions();
-                ApplyGraphicsPreferences(GetViewport() as Window, perfRender, highRefresh);
+                ApplyGraphicsPreferences(GetViewport() as Window, lowResViewport, highRefresh);
                 break;
             case "fpsMode":
                 highRefresh = !highRefresh;
                 SyncActiveGraphicsOptions();
-                ApplyGraphicsPreferences(GetViewport() as Window, perfRender, highRefresh);
+                ApplyGraphicsPreferences(GetViewport() as Window, lowResViewport, highRefresh);
                 break;
             case "workshop":
                 editing = false;
@@ -658,7 +666,7 @@ public partial class TouchShortcuts : CanvasLayer
             case "default":
                 Defaults();
                 SyncActiveGraphicsOptions();
-                ApplyGraphicsPreferences(GetViewport() as Window, perfRender, highRefresh);
+                ApplyGraphicsPreferences(GetViewport() as Window, lowResViewport, highRefresh);
                 break;
             default: return;
         }

@@ -19,7 +19,6 @@ public static class TouchInputFixes
         Input.UseAccumulatedInput = true;
         var window = game.GetTree().Root;
         window.FocusExited += ActiveTouches.Clear;
-        RenderingServer.ViewportSetMsaa2D(window.GetViewportRid(), RenderingServer.ViewportMsaa.Disabled);
         var shortcuts = new TouchShortcuts();
         game.TreeExiting += shortcuts.QueueFree;
         Callable.From(() => window.AddChild(shortcuts)).CallDeferred();
@@ -30,9 +29,7 @@ public static class TouchInputFixes
         if (!OperatingSystem.IsIOS())
             return;
 
-        Window window = game.GetTree().Root;
-        RenderingServer.ViewportSetMsaa2D(window.GetViewportRid(), RenderingServer.ViewportMsaa.Disabled);
-        TouchShortcuts.ApplySavedGraphicsPreferences(window);
+        TouchShortcuts.ApplySavedGraphicsPreferences(game.GetTree().Root);
     }
 
     public static void ObserveTouch(NGame game, InputEvent input)
