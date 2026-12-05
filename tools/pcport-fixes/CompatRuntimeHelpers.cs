@@ -154,6 +154,7 @@ public static class CompatAssemblyBridge
         }
         Assembly loaded = context.LoadFromAssemblyPath(rewrite.LoadedPath);
         RegisterLoadedAssembly(loaded, realPath);
+        CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(loaded);
         return loaded;
     }
 
@@ -170,6 +171,7 @@ public static class CompatAssemblyBridge
         }
         Assembly loaded = Assembly.LoadFrom(rewrite.LoadedPath);
         RegisterLoadedAssembly(loaded, realPath);
+        CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(loaded);
         return loaded;
     }
 
@@ -186,6 +188,7 @@ public static class CompatAssemblyBridge
         }
         Assembly loaded = Assembly.LoadFile(rewrite.LoadedPath);
         RegisterLoadedAssembly(loaded, realPath);
+        CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(loaded);
         return loaded;
     }
 
@@ -198,17 +201,22 @@ public static class CompatAssemblyBridge
         string modId = ModCompatibility.GetActiveModIdOrFallback("stream-mod");
         (byte[] finalBytes, CompatRewriteResult rewrite) = ModCompatRewriter.PrepareAssemblyBytes(modId, raw);
         ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
+        Assembly loaded;
         if (rewrite.WasRewritten)
         {
             Console.WriteLine($"[StS2Mono] AutoCompat adapted streamed DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache})");
             using var ms = new MemoryStream(finalBytes, writable: false);
-            return context.LoadFromStream(ms);
+            loaded = context.LoadFromStream(ms);
         }
-
-        using var origMs = new MemoryStream(raw, writable: false);
-        return assemblySymbols != null
-            ? context.LoadFromStream(origMs, assemblySymbols)
-            : context.LoadFromStream(origMs);
+        else
+        {
+            using var origMs = new MemoryStream(raw, writable: false);
+            loaded = assemblySymbols != null
+                ? context.LoadFromStream(origMs, assemblySymbols)
+                : context.LoadFromStream(origMs);
+        }
+        CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(loaded);
+        return loaded;
     }
 
     public static Assembly LoadBytes(byte[] rawAssembly) => LoadBytes(rawAssembly, null);
@@ -218,12 +226,18 @@ public static class CompatAssemblyBridge
         string modId = ModCompatibility.GetActiveModIdOrFallback("mem-mod");
         (byte[] finalBytes, CompatRewriteResult rewrite) = ModCompatRewriter.PrepareAssemblyBytes(modId, rawAssembly);
         ModCompatibility.MergeRewriteIntoReport(modId, rewrite);
+        Assembly loaded;
         if (rewrite.WasRewritten)
         {
             Console.WriteLine($"[StS2Mono] AutoCompat adapted in-memory DLL for '{modId}' ({rewrite.RewriteCount} edits, cache={rewrite.FromCache})");
-            return Assembly.Load(finalBytes);
+            loaded = Assembly.Load(finalBytes);
         }
-        return rawSymbolStore != null ? Assembly.Load(rawAssembly, rawSymbolStore) : Assembly.Load(rawAssembly);
+        else
+        {
+            loaded = rawSymbolStore != null ? Assembly.Load(rawAssembly, rawSymbolStore) : Assembly.Load(rawAssembly);
+        }
+        CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(loaded);
+        return loaded;
     }
 
     private static byte[] ReadStreamToBytes(Stream stream)
@@ -494,13 +508,207 @@ public static class CompatGameShims
     }
 
     /// <summary>
-    /// Signals to RitsuLib's PatchInliningGuard that StS2Mono globally disables interpreter inlining.
+    /// Signals to RitsuLib's PatchInliningGuard that StS2Mono protects game/mod methods from interpreter inlining.
     /// </summary>
     public static bool IsStS2MonoInterpreterReady()
     {
-        return string.Equals(System.Environment.GetEnvironmentVariable("STS2MONO_LOADED"), "1", StringComparison.Ordinal)
-            && string.Equals(System.Environment.GetEnvironmentVariable("MONO_INTERPRETER_OPTIONS"), "-inline", StringComparison.Ordinal);
+        if (!string.Equals(System.Environment.GetEnvironmentVariable("STS2MONO_LOADED"), "1", StringComparison.Ordinal))
+            return false;
+        return string.Equals(System.Environment.GetEnvironmentVariable("STS2MONO_SELECTIVE_INLINE"), "1", StringComparison.Ordinal)
+            || string.Equals(System.Environment.GetEnvironmentVariable("MONO_INTERPRETER_OPTIONS"), "-inline", StringComparison.Ordinal);
     }
 
     public static bool InterpreterInliningAlreadyDisabled(MethodBase? _) => true;
+}
+
+/// <summary>
+/// Automatically registers Godot C# scripts ([AssemblyHasScriptsAttribute] / [ScriptPathAttribute])
+/// from mod assemblies and dynamically loaded multi-version sub-assemblies into Godot's
+/// ScriptManagerBridge so .tscn/.tres/.gd preload("res://...cs") VFX &amp; custom nodes work even
+/// without RitsuLib. Safe and idempotent (PathScriptTypeBiMap uses TryAdd).
+/// </summary>
+public static class CompatGodotScriptRegistrar
+{
+    private static readonly ConditionalWeakTable<Assembly, object> RegisteredAssemblies = new();
+    private static readonly FieldInfo? NativeFuncsInitializedField =
+        typeof(Godot.NativeInterop.NativeFuncs).GetField("initialized", BindingFlags.Static | BindingFlags.NonPublic);
+    private static readonly MethodInfo? LookupScriptsMethod =
+        typeof(Godot.Bridge.ScriptManagerBridge).GetMethod(
+            "LookupScriptsInAssembly",
+            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+            null,
+            new[] { typeof(Assembly) },
+            null);
+
+    private static bool IsGodotRuntimeInitialized()
+    {
+        try
+        {
+            return NativeFuncsInitializedField != null && NativeFuncsInitializedField.GetValue(null) is true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryRegisterAssemblyScripts(Assembly? assembly)
+    {
+        if (assembly == null || assembly.IsDynamic || LookupScriptsMethod == null)
+            return false;
+        if (!IsGodotRuntimeInitialized())
+            return false;
+        if (RegisteredAssemblies.TryGetValue(assembly, out _))
+            return false;
+
+        try
+        {
+            if (!assembly.IsDefined(typeof(Godot.AssemblyHasScriptsAttribute), inherit: false))
+            {
+                RegisteredAssemblies.AddOrUpdate(assembly, new object());
+                return false;
+            }
+
+            RegisteredAssemblies.AddOrUpdate(assembly, new object());
+            LookupScriptsMethod.Invoke(null, new object[] { assembly });
+            Console.WriteLine($"[StS2Mono] Registered Godot C# scripts for mod assembly '{assembly.GetName().Name}'");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[StS2Mono] Godot C# script registration skipped for '{assembly.GetName().Name}': {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+}
+
+/// <summary>
+/// Transparent iOS Metal RenderingDevice compatibility shims targeted by ModCompatRewriter.
+/// Apple Metal GPUs (Apple1-Apple9) do not support read_write access on MTLPixelFormatRG11B10Float
+/// (B10G11R11UfloatPack32 / GLSL r11f_g11f_b10f) or MTLPixelFormatRGB10A2Unorm (rgb10_a2), which
+/// causes custom CompositorEffect / compute bloom shaders (such as Valencina's NativeBloomEffect)
+/// to fail pipeline compilation or validation on iOS. Promoting these storage formats consistently to
+/// R16G16B16A16Sfloat (rgba16f, supported by Metal Read-Write Tier 2 on all modern Apple GPUs)
+/// restores full HDR bloom and compute VFX fidelity on iOS Metal.
+/// </summary>
+public static class CompatRenderingShims
+{
+    private static int loggedShaderPromotion;
+    private static int loggedTexturePromotion;
+
+    public static bool ForceMetalCompatForTesting { get; set; }
+
+    private static bool ShouldApplyMetalCompat => OperatingSystem.IsIOS() || ForceMetalCompatForTesting;
+
+    public static bool TrySanitizeComputeGlslForMetal(string source, out string sanitized)
+    {
+        sanitized = source;
+        if (string.IsNullOrEmpty(source))
+            return false;
+
+        bool hasR11 = source.Contains("r11f_g11f_b10f", StringComparison.Ordinal);
+        bool hasRgb10 = source.Contains("rgb10_a2", StringComparison.Ordinal);
+        if (!hasR11 && !hasRgb10)
+            return false;
+
+        bool changed = false;
+        string[] lines = source.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (!line.Contains("image", StringComparison.Ordinal) || !line.Contains("layout", StringComparison.Ordinal))
+                continue;
+
+            if (line.Contains("r11f_g11f_b10f", StringComparison.Ordinal))
+            {
+                lines[i] = line.Replace("r11f_g11f_b10f", "rgba16f", StringComparison.Ordinal);
+                changed = true;
+            }
+            else if (line.Contains("rgb10_a2", StringComparison.Ordinal)
+                && !line.Contains("writeonly", StringComparison.Ordinal))
+            {
+                lines[i] = line.Replace("rgb10_a2", "rgba16f", StringComparison.Ordinal);
+                changed = true;
+            }
+        }
+
+        if (!changed)
+            return false;
+
+        sanitized = string.Join('\n', lines);
+        return true;
+    }
+
+    public static RDShaderSpirV ShaderCompileSpirVFromSource(
+        RenderingDevice rd,
+        RDShaderSource shaderSource,
+        bool allowCache = true)
+    {
+        if (ShouldApplyMetalCompat && shaderSource != null)
+        {
+            string? origCompute = shaderSource.SourceCompute;
+            if (!string.IsNullOrEmpty(origCompute) && TrySanitizeComputeGlslForMetal(origCompute, out string patchedCompute))
+            {
+                if (System.Threading.Interlocked.Exchange(ref loggedShaderPromotion, 1) == 0)
+                    Console.WriteLine("[StS2Mono] Metal RD compat: promoted compute storage image format (r11f_g11f_b10f/rgb10_a2 -> rgba16f)");
+
+                shaderSource.SourceCompute = patchedCompute;
+                try
+                {
+                    return rd.ShaderCompileSpirVFromSource(shaderSource, allowCache);
+                }
+                finally
+                {
+                    shaderSource.SourceCompute = origCompute;
+                }
+            }
+        }
+
+        return rd.ShaderCompileSpirVFromSource(shaderSource, allowCache);
+    }
+
+    public static bool TextureIsFormatSupportedForUsage(
+        RenderingDevice rd,
+        RenderingDevice.DataFormat format,
+        RenderingDevice.TextureUsageBits usageFlags)
+    {
+        if (ShouldApplyMetalCompat
+            && format == RenderingDevice.DataFormat.B10G11R11UfloatPack32
+            && (usageFlags & RenderingDevice.TextureUsageBits.StorageBit) != 0)
+        {
+            return rd.TextureIsFormatSupportedForUsage(RenderingDevice.DataFormat.R16G16B16A16Sfloat, usageFlags);
+        }
+
+        return rd.TextureIsFormatSupportedForUsage(format, usageFlags);
+    }
+
+    public static Rid TextureCreate(
+        RenderingDevice rd,
+        RDTextureFormat format,
+        RDTextureView view,
+        Godot.Collections.Array<byte[]>? data = null)
+    {
+        if (ShouldApplyMetalCompat
+            && format != null
+            && format.Format == RenderingDevice.DataFormat.B10G11R11UfloatPack32
+            && (format.UsageBits & RenderingDevice.TextureUsageBits.StorageBit) != 0
+            && (data == null || data.Count == 0))
+        {
+            if (System.Threading.Interlocked.Exchange(ref loggedTexturePromotion, 1) == 0)
+                Console.WriteLine("[StS2Mono] Metal RD compat: promoted B10G11R11 storage texture to R16G16B16A16Sfloat");
+
+            RenderingDevice.DataFormat orig = format.Format;
+            format.Format = RenderingDevice.DataFormat.R16G16B16A16Sfloat;
+            try
+            {
+                return rd.TextureCreate(format, view, data);
+            }
+            finally
+            {
+                format.Format = orig;
+            }
+        }
+
+        return rd.TextureCreate(format, view, data);
+    }
 }

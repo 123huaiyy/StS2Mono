@@ -8,33 +8,45 @@ namespace StS2Mono.GameFixes;
 public sealed class PckSanitizeResult
 {
     public string LoadedPath { get; set; } = "";
+    public string? OverlayPath { get; set; }
     public bool WasRewritten { get; set; }
     public bool FromCache { get; set; }
     public int TranscodedTextures { get; set; }
+    public int PatchedScripts { get; set; }
     public List<string> Actions { get; set; } = new();
     public List<string> Warnings { get; set; } = new();
 }
 
 /// <summary>
 /// Inspects Godot 4.x .pck resource packs before ProjectSettings.LoadResourcePack.
-/// - Detects PC-only S3TC/RGTC (DXT1/DXT3/DXT5/BC4/BC5) .ctex textures inside the pack and transcodes
-///   them into iOS-universal RGBA8 .ctex inside Documents/mods/.sts2compat_cache/.
-/// - Audits .gdshader entries for desktop-only features and logs diagnostics.
+/// - Detects PC-only S3TC/RGTC/BPTC (DXT1/DXT3/DXT5/BC4/BC5/BC7/BC6H/DXT5_RA_AS_RG) .ctex textures
+///   and transcodes them into iOS Metal-universal RGBA8 / RGBAH .ctex.
+/// - Synchronizes GDScript OS.get_name() / OS.has_feature("android") checks with StS2Mono's C# Android
+///   platform spoof so mixed C#/GDScript mods (such as Valencina's native particle runtime) do not reject iOS.
+/// - Emits a tiny zero-copy overlay .pck containing only modified entries (mounted with replace_files=true)
+///   so 300MB+ mod packs adapt in milliseconds without duplicating hundreds of megabytes on device storage.
 /// </summary>
 public static class PckCompatSanitizer
 {
-    public const int SanitizerVersion = 1;
+    public const int SanitizerVersion = 2;
 
     // Godot 4 Image::Format enum values (core/io/image.h)
     private const uint FormatRgba8 = 5;
+    private const uint FormatRgbah = 15;
     private const uint FormatDxt1 = 17;
     private const uint FormatDxt3 = 18;
     private const uint FormatDxt5 = 19;
     private const uint FormatRgtcR = 20;
     private const uint FormatRgtcRg = 21;
     private const uint FormatBptcRgba = 22;
+    private const uint FormatBptcRgbf = 23;
+    private const uint FormatBptcRgbfu = 24;
+    private const uint FormatDxt5RaAsRg = 34;
 
     private const uint DataFormatImage = 0;
+
+    private const ulong MaxCtexEntryBytes = 64UL * 1024UL * 1024UL;
+    private const ulong MaxScriptEntryBytes = 2UL * 1024UL * 1024UL;
 
     private sealed class PackEntry
     {
@@ -45,7 +57,11 @@ public static class PckCompatSanitizer
         public uint Flags { get; init; }
     }
 
-    public static PckSanitizeResult PreparePck(string modId, string sourcePckPath, string? cacheRootOverride = null)
+    public static PckSanitizeResult PreparePck(
+        string modId,
+        string sourcePckPath,
+        string? cacheRootOverride = null,
+        bool preferOverlay = true)
     {
         var result = new PckSanitizeResult { LoadedPath = sourcePckPath };
         if (string.IsNullOrWhiteSpace(sourcePckPath) || !File.Exists(sourcePckPath))
@@ -55,12 +71,23 @@ public static class PckCompatSanitizer
 
         try
         {
-            string hash = ComputeFileHash16(sourcePckPath);
+            using var fs = File.OpenRead(sourcePckPath);
+            if (!TryReadPackHeader(fs, out uint fmtVersion, out uint flags, out ulong fileBase, out ulong indexOffset, out byte[] rawHeader, out List<PackEntry> entries, out byte[] indexFingerprintBytes))
+                return result;
+
+            // Encrypted directory or encrypted entries cannot be safely rewritten.
+            if ((flags & 1u) != 0)
+                return result;
+
+            string hash = ComputePackFingerprint16(fs.Length, rawHeader, indexFingerprintBytes);
             string cacheRoot = cacheRootOverride ?? ModControlStore.CompatCacheDir;
             string safeMod = string.IsNullOrWhiteSpace(modId) ? Path.GetFileNameWithoutExtension(sourcePckPath) : modId;
-            string cacheDir = Path.Combine(cacheRoot, Sanitize(safeMod), $"{hash}_pck_v{SanitizerVersion}");
-            string cachedPck = Path.Combine(cacheDir, Path.GetFileName(sourcePckPath));
-            string cachedMeta = cachedPck + ".compat.json";
+            string modeTag = preferOverlay ? "ov" : "full";
+            string cacheDir = Path.Combine(cacheRoot, Sanitize(safeMod), $"{hash}_pck_v{SanitizerVersion}_{modeTag}");
+            string baseName = Path.GetFileName(sourcePckPath);
+            string cachedFullPck = Path.Combine(cacheDir, baseName);
+            string cachedOverlayPck = Path.Combine(cacheDir, Path.GetFileNameWithoutExtension(baseName) + ".compat_overlay.pck");
+            string cachedMeta = Path.Combine(cacheDir, baseName + ".compat.json");
 
             if (File.Exists(cachedMeta))
             {
@@ -69,9 +96,26 @@ public static class PckCompatSanitizer
                     PckSanitizeResult? saved = JsonSerializer.Deserialize<PckSanitizeResult>(File.ReadAllText(cachedMeta));
                     if (saved != null)
                     {
-                        saved.LoadedPath = saved.WasRewritten && File.Exists(cachedPck) ? cachedPck : sourcePckPath;
-                        saved.FromCache = true;
-                        return saved;
+                        if (!saved.WasRewritten)
+                        {
+                            saved.LoadedPath = sourcePckPath;
+                            saved.OverlayPath = null;
+                            saved.FromCache = true;
+                            return saved;
+                        }
+                        if (preferOverlay && !string.IsNullOrEmpty(saved.OverlayPath) && File.Exists(saved.OverlayPath))
+                        {
+                            saved.LoadedPath = sourcePckPath;
+                            saved.FromCache = true;
+                            return saved;
+                        }
+                        if (!preferOverlay && File.Exists(cachedFullPck))
+                        {
+                            saved.LoadedPath = cachedFullPck;
+                            saved.OverlayPath = null;
+                            saved.FromCache = true;
+                            return saved;
+                        }
                     }
                 }
                 catch
@@ -80,72 +124,106 @@ public static class PckCompatSanitizer
                 }
             }
 
-            using var fs = File.OpenRead(sourcePckPath);
-            if (!TryReadPackHeader(fs, out uint fmtVersion, out uint flags, out ulong fileBase, out ulong indexOffset, out byte[] rawHeader, out List<PackEntry> entries))
-                return result;
-
-            // Encrypted directory or encrypted entries cannot be safely rewritten.
-            if ((flags & 1u) != 0)
-                return result;
-
             var replacements = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            int s3tcCount = 0;
             int bptcCount = 0;
+            int unsupportedBcCount = 0;
             int shaderWarnings = 0;
+            Span<byte> ctexPeek = stackalloc byte[52];
 
             foreach (PackEntry entry in entries)
             {
-                if ((entry.Flags & 1u) != 0 || entry.Size == 0 || entry.Size > 32 * 1024 * 1024)
+                if ((entry.Flags & 1u) != 0 || entry.Size == 0)
                     continue;
 
-                if (entry.Name.EndsWith(".ctex", StringComparison.OrdinalIgnoreCase))
+                if (entry.Name.EndsWith(".ctex", StringComparison.OrdinalIgnoreCase) && entry.Size <= MaxCtexEntryBytes)
                 {
-                    byte[] payload = ReadEntryBytes(fs, fileBase, entry);
-                    if (TryInspectCtex(payload, out uint dataFormat, out uint imgFormat, out int width, out int height))
+                    // Fast 52-byte header peek avoids reading WebP/Lossless textures into RAM at all!
+                    if (entry.Size < 52)
+                        continue;
+                    fs.Position = (long)(fileBase + entry.Offset);
+                    fs.ReadExactly(ctexPeek);
+                    if (!TryInspectCtexHeader(ctexPeek, out uint dataFormat, out uint imgFormat, out int width, out int height))
+                        continue;
+
+                    if (dataFormat == DataFormatImage && IsPcOnlyBlockCompressedFormat(imgFormat))
                     {
-                        if (dataFormat == DataFormatImage && imgFormat is FormatDxt1 or FormatDxt3 or FormatDxt5 or FormatRgtcR or FormatRgtcRg)
+                        byte[] payload = ReadEntryBytes(fs, fileBase, entry);
+                        byte[]? transcoded = TryTranscodeBcCtex(payload, imgFormat, width, height);
+                        if (transcoded != null)
                         {
-                            byte[]? rgbaCtex = TryTranscodeBcCtexToRgba8(payload, imgFormat, width, height);
-                            if (rgbaCtex != null)
-                            {
-                                replacements[entry.Name] = rgbaCtex;
-                                result.TranscodedTextures++;
-                            }
+                            replacements[entry.Name] = transcoded;
+                            result.TranscodedTextures++;
+                            if (imgFormat is FormatBptcRgba or FormatBptcRgbf or FormatBptcRgbfu)
+                                bptcCount++;
+                            else
+                                s3tcCount++;
                         }
-                        else if (dataFormat == DataFormatImage && imgFormat == FormatBptcRgba)
+                        else
                         {
-                            bptcCount++;
+                            unsupportedBcCount++;
                         }
+                    }
+                }
+                else if (entry.Name.EndsWith(".gd", StringComparison.OrdinalIgnoreCase) && entry.Size <= MaxScriptEntryBytes)
+                {
+                    byte[] rawScript = ReadEntryBytes(fs, fileBase, entry);
+                    if (TrySanitizeGdScriptPlatformChecks(rawScript, out byte[] patchedScript))
+                    {
+                        replacements[entry.Name] = patchedScript;
+                        result.PatchedScripts++;
                     }
                 }
                 else if (entry.Name.EndsWith(".gdshader", StringComparison.OrdinalIgnoreCase) && entry.Size <= 256 * 1024)
                 {
                     string shader = Encoding.UTF8.GetString(ReadEntryBytes(fs, fileBase, entry));
-                    if (shader.Contains("hint_depth_texture", StringComparison.Ordinal)
-                        || shader.Contains("compute", StringComparison.OrdinalIgnoreCase))
+                    if (shader.Contains("hint_depth_texture", StringComparison.Ordinal))
                     {
                         shaderWarnings++;
                     }
                 }
             }
 
-            if (bptcCount > 0)
-                result.Warnings.Add($"资源包内含 {bptcCount} 张 PC 端 BPTC 贴图，若出现黑块请在导出时改用无损或 WebP");
+            if (unsupportedBcCount > 0)
+                result.Warnings.Add($"资源包内含 {unsupportedBcCount} 张非常规 PC 压缩贴图未能自动转码，若出现黑块请在导出时改用无损或 WebP");
             if (shaderWarnings > 0)
-                result.Warnings.Add($"资源包内含 {shaderWarnings} 个桌面特化着色器，若渲染异常可在日志核对编译信息");
+                result.Warnings.Add($"资源包内含 {shaderWarnings} 个深度采样着色器，若渲染异常可在日志核对编译信息");
 
             Directory.CreateDirectory(cacheDir);
             if (replacements.Count > 0)
             {
-                string tempPck = cachedPck + ".tmp";
-                WritePatchedPack(fs, fmtVersion, flags, fileBase, rawHeader, entries, replacements, tempPck);
-                File.Move(tempPck, cachedPck, overwrite: true);
-                result.LoadedPath = cachedPck;
+                if (preferOverlay)
+                {
+                    string tempOverlay = cachedOverlayPck + ".tmp";
+                    WriteOverlayPack(fmtVersion, flags, rawHeader, entries, replacements, tempOverlay);
+                    File.Move(tempOverlay, cachedOverlayPck, overwrite: true);
+                    result.LoadedPath = sourcePckPath;
+                    result.OverlayPath = cachedOverlayPck;
+                }
+                else
+                {
+                    string tempPck = cachedFullPck + ".tmp";
+                    WritePatchedPack(fs, fmtVersion, flags, fileBase, rawHeader, entries, replacements, tempPck);
+                    File.Move(tempPck, cachedFullPck, overwrite: true);
+                    result.LoadedPath = cachedFullPck;
+                    result.OverlayPath = null;
+                }
+
                 result.WasRewritten = true;
-                result.Actions.Add($"已自动将资源包内 {replacements.Count} 张 PC 端 S3TC/RGTC 压缩贴图转码为 iOS 通用 RGBA8");
+                if (s3tcCount > 0 && bptcCount > 0)
+                    result.Actions.Add($"已自动将资源包内 {s3tcCount} 张 S3TC/RGTC 与 {bptcCount} 张 BPTC(BC7/BC6H) 贴图转码为 iOS Metal 通用格式");
+                else if (bptcCount > 0)
+                    result.Actions.Add($"已自动将资源包内 {bptcCount} 张 PC 端 BPTC(BC7/BC6H) 压缩贴图转码为 iOS Metal 通用格式");
+                else if (s3tcCount > 0)
+                    result.Actions.Add($"已自动将资源包内 {s3tcCount} 张 PC 端 S3TC/RGTC 压缩贴图转码为 iOS 通用 RGBA8");
+
+                if (result.PatchedScripts > 0)
+                    result.Actions.Add($"已自动同步 {result.PatchedScripts} 个 GDScript 脚本的移动端平台判定以兼容 iOS");
             }
             else
             {
                 result.LoadedPath = sourcePckPath;
+                result.OverlayPath = null;
                 result.WasRewritten = false;
             }
 
@@ -164,8 +242,148 @@ public static class PckCompatSanitizer
         {
             Console.WriteLine($"[StS2Mono] PckCompatSanitizer error on '{sourcePckPath}': {ex.Message}");
             result.LoadedPath = sourcePckPath;
+            result.OverlayPath = null;
             return result;
         }
+    }
+
+    private static bool IsPcOnlyBlockCompressedFormat(uint imgFormat) => imgFormat is
+        FormatDxt1 or FormatDxt3 or FormatDxt5 or
+        FormatRgtcR or FormatRgtcRg or
+        FormatBptcRgba or FormatBptcRgbf or FormatBptcRgbfu or
+        FormatDxt5RaAsRg;
+
+    /// <summary>
+    /// Synchronizes GDScript OS.get_name() / OS.has_feature("android") checks with StS2Mono's C# Android
+    /// spoof when the script does not explicitly handle "iOS". Avoids touching comments or string literals.
+    /// </summary>
+    internal static bool TrySanitizeGdScriptPlatformChecks(byte[] rawBytes, out byte[] patchedBytes)
+    {
+        patchedBytes = rawBytes;
+        string text = Encoding.UTF8.GetString(rawBytes);
+
+        // Quick reject without allocations for the 99.9% of scripts that never query OS platform.
+        bool hasGetName = text.Contains("OS.get_name()", StringComparison.Ordinal);
+        bool hasAndroidFeature = text.Contains("OS.has_feature(\"android\")", StringComparison.Ordinal)
+            || text.Contains("OS.has_feature('android')", StringComparison.Ordinal);
+        if (!hasGetName && !hasAndroidFeature)
+            return false;
+
+        // If the script already explicitly mentions iOS, assume the author handled iOS intentionally.
+        if (text.Contains("\"iOS\"", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("'iOS'", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Only rewrite OS.get_name() if the script actually compares or checks against desktop/Android names
+        // (avoids touching pure diagnostic/telemetry logs that only print OS.get_name()).
+        bool relevantGetName = hasGetName && (
+            text.Contains("\"Android\"", StringComparison.Ordinal)
+            || text.Contains("'Android'", StringComparison.Ordinal)
+            || text.Contains("\"Windows\"", StringComparison.Ordinal)
+            || text.Contains("'Windows'", StringComparison.Ordinal)
+            || text.Contains("\"macOS\"", StringComparison.Ordinal)
+            || text.Contains("'macOS'", StringComparison.Ordinal));
+
+        if (!relevantGetName && !hasAndroidFeature)
+            return false;
+
+        var sb = new StringBuilder(text.Length + 128);
+        int i = 0;
+        int edits = 0;
+        int len = text.Length;
+
+        while (i < len)
+        {
+            char c = text[i];
+
+            // Skip line comments (# ... \n)
+            if (c == '#')
+            {
+                int nl = text.IndexOf('\n', i);
+                if (nl < 0)
+                {
+                    sb.Append(text, i, len - i);
+                    break;
+                }
+                sb.Append(text, i, nl - i + 1);
+                i = nl + 1;
+                continue;
+            }
+
+            // Skip string literals ("...", '...', """...""", '''...''')
+            if (c == '"' || c == '\'')
+            {
+                bool triple = i + 2 < len && text[i + 1] == c && text[i + 2] == c;
+                int start = i;
+                i += triple ? 3 : 1;
+                while (i < len)
+                {
+                    if (triple)
+                    {
+                        if (i + 2 < len && text[i] == c && text[i + 1] == c && text[i + 2] == c)
+                        {
+                            i += 3;
+                            break;
+                        }
+                        i++;
+                    }
+                    else
+                    {
+                        if (text[i] == '\\' && i + 1 < len)
+                        {
+                            i += 2;
+                            continue;
+                        }
+                        if (text[i] == c || text[i] == '\n')
+                        {
+                            i++;
+                            break;
+                        }
+                        i++;
+                    }
+                }
+                sb.Append(text, start, i - start);
+                continue;
+            }
+
+            // Match token boundary before "OS."
+            bool atBoundary = i == 0 || !(char.IsLetterOrDigit(text[i - 1]) || text[i - 1] == '_' || text[i - 1] == '.');
+            if (atBoundary && c == 'O')
+            {
+                if (relevantGetName && MatchesAt(text, i, "OS.get_name()"))
+                {
+                    sb.Append("(\"Android\" if OS.get_name() == \"iOS\" else OS.get_name())");
+                    i += "OS.get_name()".Length;
+                    edits++;
+                    continue;
+                }
+                if (hasAndroidFeature && (MatchesAt(text, i, "OS.has_feature(\"android\")") || MatchesAt(text, i, "OS.has_feature('android')")))
+                {
+                    sb.Append("(OS.has_feature(\"android\") or OS.has_feature(\"ios\"))");
+                    i += "OS.has_feature(\"android\")".Length;
+                    edits++;
+                    continue;
+                }
+            }
+
+            sb.Append(c);
+            i++;
+        }
+
+        if (edits == 0)
+            return false;
+
+        patchedBytes = Encoding.UTF8.GetBytes(sb.ToString());
+        return true;
+    }
+
+    private static bool MatchesAt(string text, int index, string pattern)
+    {
+        if (index + pattern.Length > text.Length)
+            return false;
+        return text.AsSpan(index, pattern.Length).SequenceEqual(pattern.AsSpan());
     }
 
     private static bool TryReadPackHeader(
@@ -175,7 +393,8 @@ public static class PckCompatSanitizer
         out ulong fileBase,
         out ulong indexOffset,
         out byte[] rawHeader,
-        out List<PackEntry> entries)
+        out List<PackEntry> entries,
+        out byte[] indexFingerprintBytes)
     {
         fmtVersion = 0;
         flags = 0;
@@ -183,6 +402,7 @@ public static class PckCompatSanitizer
         indexOffset = 0;
         rawHeader = Array.Empty<byte>();
         entries = new List<PackEntry>();
+        indexFingerprintBytes = Array.Empty<byte>();
 
         if (fs.Length < 40)
             return false;
@@ -222,6 +442,7 @@ public static class PckCompatSanitizer
             return false;
         }
 
+        long indexStart = fs.Position;
         using var br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
         uint count = br.ReadUInt32();
         if (count > 200_000)
@@ -247,7 +468,27 @@ public static class PckCompatSanitizer
             });
         }
 
+        long indexEnd = fs.Position;
+        long indexLen = indexEnd - indexStart;
+        if (indexLen > 0 && indexLen <= 32 * 1024 * 1024)
+        {
+            indexFingerprintBytes = new byte[indexLen];
+            fs.Position = indexStart;
+            fs.ReadExactly(indexFingerprintBytes);
+        }
+
         return true;
+    }
+
+    private static string ComputePackFingerprint16(long fileLength, byte[] rawHeader, byte[] indexBytes)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> lenBytes = stackalloc byte[8];
+        BinaryPrimitives.WriteInt64LittleEndian(lenBytes, fileLength);
+        sha.AppendData(lenBytes);
+        sha.AppendData(rawHeader);
+        sha.AppendData(indexBytes);
+        return Convert.ToHexString(sha.GetHashAndReset()).Substring(0, 16).ToLowerInvariant();
     }
 
     private static byte[] ReadEntryBytes(FileStream fs, ulong fileBase, PackEntry entry)
@@ -256,6 +497,40 @@ public static class PckCompatSanitizer
         fs.Position = (long)(fileBase + entry.Offset);
         fs.ReadExactly(data);
         return data;
+    }
+
+    private static void WriteOverlayPack(
+        uint fmtVersion,
+        uint flags,
+        byte[] rawHeader,
+        List<PackEntry> allEntries,
+        Dictionary<string, byte[]> replacements,
+        string dstPath)
+    {
+        using var dst = File.Create(dstPath);
+        WriteV3HeaderPlaceholder(dst, fmtVersion, flags, rawHeader, out ulong newFileBase);
+
+        var overlayEntries = new List<PackEntry>(replacements.Count);
+        foreach (PackEntry entry in allEntries)
+        {
+            if (!replacements.TryGetValue(entry.Name, out byte[]? data))
+                continue;
+
+            Align16(dst, newFileBase);
+            ulong offset = (ulong)(dst.Position - (long)newFileBase);
+            dst.Write(data);
+
+            overlayEntries.Add(new PackEntry
+            {
+                Name = entry.Name,
+                Offset = offset,
+                Size = (ulong)data.Length,
+                Md5 = MD5.HashData(data),
+                Flags = entry.Flags,
+            });
+        }
+
+        WriteV3DirectoryAndFinalize(dst, overlayEntries);
     }
 
     private static void WritePatchedPack(
@@ -268,8 +543,58 @@ public static class PckCompatSanitizer
         Dictionary<string, byte[]> replacements,
         string dstPath)
     {
-        // Always emit clean Godot v3 relative-base pack (supported natively by Godot 4.5.1).
         using var dst = File.Create(dstPath);
+        WriteV3HeaderPlaceholder(dst, fmtVersion, flags, rawHeader, out ulong newFileBase);
+
+        byte[] copyBuf = new byte[64 * 1024];
+        var updated = new List<PackEntry>(entries.Count);
+        foreach (PackEntry entry in entries)
+        {
+            Align16(dst, newFileBase);
+            ulong offset = (ulong)(dst.Position - (long)newFileBase);
+
+            if (replacements.TryGetValue(entry.Name, out byte[]? replaced))
+            {
+                dst.Write(replaced);
+                updated.Add(new PackEntry
+                {
+                    Name = entry.Name,
+                    Offset = offset,
+                    Size = (ulong)replaced.Length,
+                    Md5 = MD5.HashData(replaced),
+                    Flags = entry.Flags,
+                });
+            }
+            else
+            {
+                // Stream untouched entries in 64KB chunks without large RAM allocations.
+                src.Position = (long)(srcFileBase + entry.Offset);
+                ulong remaining = entry.Size;
+                while (remaining > 0)
+                {
+                    int toRead = (int)Math.Min((ulong)copyBuf.Length, remaining);
+                    int read = src.Read(copyBuf, 0, toRead);
+                    if (read <= 0)
+                        throw new EndOfStreamException($"Unexpected EOF copying '{entry.Name}'");
+                    dst.Write(copyBuf, 0, read);
+                    remaining -= (ulong)read;
+                }
+                updated.Add(new PackEntry
+                {
+                    Name = entry.Name,
+                    Offset = offset,
+                    Size = entry.Size,
+                    Md5 = entry.Md5,
+                    Flags = entry.Flags,
+                });
+            }
+        }
+
+        WriteV3DirectoryAndFinalize(dst, updated);
+    }
+
+    private static void WriteV3HeaderPlaceholder(FileStream dst, uint fmtVersion, uint flags, byte[] rawHeader, out ulong newFileBase)
+    {
         byte[] header = new byte[40];
         if (fmtVersion == 3)
         {
@@ -283,41 +608,27 @@ public static class PckCompatSanitizer
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(20, 4), flags | 2u);
         }
 
-        const ulong newFileBase = 48; // 16-byte aligned after 40-byte header
+        newFileBase = 48; // 16-byte aligned after 40-byte header
         BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(24, 8), newFileBase);
         dst.Write(header);
         dst.Write(new byte[newFileBase - 40]);
+    }
 
-        var updated = new List<PackEntry>(entries.Count);
-        foreach (PackEntry entry in entries)
-        {
-            // Align each file to 16 bytes relative to fileBase
-            long rel = dst.Position - (long)newFileBase;
-            int pad = (int)((16 - (rel % 16)) % 16);
-            if (pad > 0)
-                dst.Write(new byte[pad]);
+    private static void Align16(FileStream dst, ulong fileBase)
+    {
+        long rel = dst.Position - (long)fileBase;
+        int pad = (int)((16 - (rel % 16)) % 16);
+        if (pad > 0)
+            dst.Write(new byte[pad]);
+    }
 
-            ulong offset = (ulong)(dst.Position - (long)newFileBase);
-            byte[] data = replacements.TryGetValue(entry.Name, out byte[]? replaced)
-                ? replaced
-                : ReadEntryBytes(src, srcFileBase, entry);
-            dst.Write(data);
-
-            updated.Add(new PackEntry
-            {
-                Name = entry.Name,
-                Offset = offset,
-                Size = (ulong)data.Length,
-                Md5 = MD5.HashData(data),
-                Flags = entry.Flags,
-            });
-        }
-
+    private static void WriteV3DirectoryAndFinalize(FileStream dst, List<PackEntry> entries)
+    {
         ulong newIndexOffset = (ulong)dst.Position;
         using (var bw = new BinaryWriter(dst, Encoding.UTF8, leaveOpen: true))
         {
-            bw.Write((uint)updated.Count);
-            foreach (PackEntry entry in updated)
+            bw.Write((uint)entries.Count);
+            foreach (PackEntry entry in entries)
             {
                 byte[] nameBytes = Encoding.UTF8.GetBytes(entry.Name);
                 int pad = (4 - (nameBytes.Length % 4)) % 4;
@@ -337,7 +648,7 @@ public static class PckCompatSanitizer
         dst.Write(idxBytes);
     }
 
-    private static bool TryInspectCtex(byte[] data, out uint dataFormat, out uint imageFormat, out int width, out int height)
+    private static bool TryInspectCtexHeader(ReadOnlySpan<byte> data, out uint dataFormat, out uint imageFormat, out int width, out int height)
     {
         dataFormat = 0;
         imageFormat = 0;
@@ -348,14 +659,14 @@ public static class PckCompatSanitizer
         if (data[0] != (byte)'G' || data[1] != (byte)'S' || data[2] != (byte)'T' || data[3] != (byte)'2')
             return false;
 
-        width = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(8, 4));
-        height = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(12, 4));
-        dataFormat = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(36, 4));
-        imageFormat = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(48, 4));
+        width = (int)BinaryPrimitives.ReadUInt32LittleEndian(data[8..12]);
+        height = (int)BinaryPrimitives.ReadUInt32LittleEndian(data[12..16]);
+        dataFormat = BinaryPrimitives.ReadUInt32LittleEndian(data[36..40]);
+        imageFormat = BinaryPrimitives.ReadUInt32LittleEndian(data[48..52]);
         return width > 0 && height > 0 && width <= 8192 && height <= 8192;
     }
 
-    private static byte[]? TryTranscodeBcCtexToRgba8(byte[] original, uint imgFormat, int width, int height)
+    internal static byte[]? TryTranscodeBcCtex(byte[] original, uint imgFormat, int width, int height)
     {
         int bw = (width + 3) / 4;
         int bh = (height + 3) / 4;
@@ -364,7 +675,11 @@ public static class PckCompatSanitizer
         if (original.Length < 52 + needed)
             return null;
 
-        byte[] rgba = new byte[width * height * 4];
+        bool isHdr = imgFormat is FormatBptcRgbf or FormatBptcRgbfu;
+        uint targetFormat = isHdr ? FormatRgbah : FormatRgba8;
+        int bytesPerPixel = isHdr ? 8 : 4;
+
+        byte[] decoded = new byte[width * height * bytesPerPixel];
         ReadOnlySpan<byte> src = original.AsSpan(52, needed);
         for (int by = 0; by < bh; by++)
         {
@@ -373,29 +688,33 @@ public static class PckCompatSanitizer
                 ReadOnlySpan<byte> block = src.Slice((by * bw + bx) * blockSize, blockSize);
                 switch (imgFormat)
                 {
-                    case FormatDxt1: DecodeBc1Block(block, rgba, width, height, bx * 4, by * 4); break;
-                    case FormatDxt3: DecodeBc2Block(block, rgba, width, height, bx * 4, by * 4); break;
-                    case FormatDxt5: DecodeBc3Block(block, rgba, width, height, bx * 4, by * 4); break;
-                    case FormatRgtcR: DecodeBc4Block(block, rgba, width, height, bx * 4, by * 4); break;
-                    case FormatRgtcRg: DecodeBc5Block(block, rgba, width, height, bx * 4, by * 4); break;
+                    case FormatDxt1: DecodeBc1Block(block, decoded, width, height, bx * 4, by * 4); break;
+                    case FormatDxt3: DecodeBc2Block(block, decoded, width, height, bx * 4, by * 4); break;
+                    case FormatDxt5: DecodeBc3Block(block, decoded, width, height, bx * 4, by * 4); break;
+                    case FormatRgtcR: DecodeBc4Block(block, decoded, width, height, bx * 4, by * 4); break;
+                    case FormatRgtcRg: DecodeBc5Block(block, decoded, width, height, bx * 4, by * 4); break;
+                    case FormatDxt5RaAsRg: DecodeDxt5RaAsRgBlock(block, decoded, width, height, bx * 4, by * 4); break;
+                    case FormatBptcRgba: BptcDecoder.DecodeBc7Block(block, decoded, width, height, bx * 4, by * 4); break;
+                    case FormatBptcRgbf: BptcDecoder.DecodeBc6hBlock(block, isSigned: true, decoded, width, height, bx * 4, by * 4); break;
+                    case FormatBptcRgbfu: BptcDecoder.DecodeBc6hBlock(block, isSigned: false, decoded, width, height, bx * 4, by * 4); break;
                     default: return null;
                 }
             }
         }
 
-        // Emit valid GST2 v1 DATA_FORMAT_IMAGE with FORMAT_RGBA8 and 0 mipmaps (base level only).
-        byte[] output = new byte[52 + rgba.Length];
+        // Emit valid GST2 v1 DATA_FORMAT_IMAGE with targetFormat (RGBA8 or RGBAH) and 0 mipmaps (base level only).
+        byte[] output = new byte[52 + decoded.Length];
         Buffer.BlockCopy(original, 0, output, 0, 52);
         // Clear mipmap flag bit (0x01000000) in flags if set, keep other metadata bits.
-        uint flags = BinaryPrimitives.ReadUInt32LittleEndian(output.AsSpan(16, 4));
-        flags &= ~0x01000000u;
-        BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(16, 4), flags);
+        uint ctexFlags = BinaryPrimitives.ReadUInt32LittleEndian(output.AsSpan(16, 4));
+        ctexFlags &= ~0x01000000u;
+        BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(16, 4), ctexFlags);
         BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(36, 4), DataFormatImage);
         BinaryPrimitives.WriteUInt16LittleEndian(output.AsSpan(40, 2), (ushort)width);
         BinaryPrimitives.WriteUInt16LittleEndian(output.AsSpan(42, 2), (ushort)height);
         BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(44, 4), 0u); // mipmaps = 0
-        BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(48, 4), FormatRgba8);
-        Buffer.BlockCopy(rgba, 0, output, 52, rgba.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(48, 4), targetFormat);
+        Buffer.BlockCopy(decoded, 0, output, 52, decoded.Length);
         return output;
     }
 
@@ -484,6 +803,32 @@ public static class PckCompatSanitizer
                 int x = ox + px;
                 if (x >= width) continue;
                 rgba[(y * width + x) * 4 + 3] = alphas[py * 4 + px];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Godot FORMAT_DXT5_RA_AS_RG (34): DXT5nm normal-map swizzle storing X in Alpha and Y in Green.
+    /// Decodes to RG (R=Alpha, G=Green, B=0, A=255) matching Godot's software unpack.
+    /// </summary>
+    private static void DecodeDxt5RaAsRgBlock(ReadOnlySpan<byte> block, byte[] rgba, int width, int height, int ox, int oy)
+    {
+        DecodeBc3Block(block, rgba, width, height, ox, oy);
+        for (int py = 0; py < 4; py++)
+        {
+            int y = oy + py;
+            if (y >= height) continue;
+            for (int px = 0; px < 4; px++)
+            {
+                int x = ox + px;
+                if (x >= width) continue;
+                int dst = (y * width + x) * 4;
+                byte a = rgba[dst + 3];
+                byte g = rgba[dst + 1];
+                rgba[dst] = a;
+                rgba[dst + 1] = g;
+                rgba[dst + 2] = 0;
+                rgba[dst + 3] = 255;
             }
         }
     }
@@ -594,12 +939,6 @@ public static class PckCompatSanitizer
             | ((ulong)block[7] << 40);
         for (int i = 0; i < 16; i++)
             output[i] = pal[(int)((bits >> (3 * i)) & 7)];
-    }
-
-    private static string ComputeFileHash16(string path)
-    {
-        using FileStream fs = File.OpenRead(path);
-        return Convert.ToHexString(SHA256.HashData(fs)).Substring(0, 16).ToLowerInvariant();
     }
 
     private static string Sanitize(string input)

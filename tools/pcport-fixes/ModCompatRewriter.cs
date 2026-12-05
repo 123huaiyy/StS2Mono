@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 6;
+    public const int EngineVersion = 7;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -1073,6 +1073,7 @@ public static class ModCompatRewriter
         int ioEdits = 0;
         int processEdits = 0;
         int loaderEdits = 0;
+        int rdEdits = 0;
         var cache = new Dictionary<string, MethodReference>(StringComparer.Ordinal);
 
         MethodReference? GetCompat(string typeName, string methodName, string[] paramTypes)
@@ -1205,6 +1206,29 @@ public static class ModCompatRewriter
                             }
                         }
                     }
+                    else if (decl == "Godot.RenderingDevice")
+                    {
+                        string? mapped = mr.Name switch
+                        {
+                            "ShaderCompileSpirVFromSource" => "ShaderCompileSpirVFromSource",
+                            "TextureIsFormatSupportedForUsage" => "TextureIsFormatSupportedForUsage",
+                            "TextureCreate" => "TextureCreate",
+                            _ => null,
+                        };
+                        if (mapped != null)
+                        {
+                            string[] pTypes = new[] { "Godot.RenderingDevice" }
+                                .Concat(mr.Parameters.Select(p => p.ParameterType.FullName))
+                                .ToArray();
+                            MethodReference? replacement = GetCompat("StS2Mono.GameFixes.CompatRenderingShims", mapped, pTypes);
+                            if (replacement != null)
+                            {
+                                ins.OpCode = OpCodes.Call;
+                                ins.Operand = replacement;
+                                rdEdits++;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1215,8 +1239,10 @@ public static class ModCompatRewriter
             report.Actions.Add($"已接管 {loaderEdits} 处多版本模组动态程序集加载（自动保留原始路径并适配子 DLL）");
         if (processEdits > 0)
             report.Actions.Add($"已将 {processEdits} 处桌面 Process.Start 调用重定向为 iOS 安全实现");
+        if (rdEdits > 0)
+            report.Actions.Add($"已为 {rdEdits} 处 RenderingDevice 渲染管线调用注入 iOS Metal 格式兼容适配");
 
-        return ioEdits + processEdits + loaderEdits;
+        return ioEdits + processEdits + loaderEdits + rdEdits;
     }
 
     /// <summary>
@@ -1378,6 +1404,12 @@ public static class ModCompatRewriter
     {
         if (!string.IsNullOrWhiteSpace(explicitPath))
             return explicitPath;
+        return ResolveLoadedGameDllPath();
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static string ResolveLoadedGameDllPath()
+    {
         string? loc = typeof(MegaCrit.Sts2.Core.Modding.ModManager).Assembly.Location;
         if (!string.IsNullOrEmpty(loc) && File.Exists(loc))
             return loc;

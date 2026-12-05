@@ -203,19 +203,22 @@ public static class ModCompatibility
         ModCrashSentinel.UpdatePhase("载入托管程序集");
         Assembly loaded = context.LoadFromAssemblyPath(rewrite.LoadedPath);
         CompatAssemblyBridge.RegisterLoadedAssembly(loaded, dllPath);
+        CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(loaded);
         return loaded;
     }
 
     /// <summary>
     /// Replaces ProjectSettings.LoadResourcePack inside ModManager.TryLoadMod.
-    /// Automatically inspects and transcodes PC-only BC/S3TC .ctex textures inside the .pck.
+    /// Automatically inspects and transcodes PC-only BC/S3TC/BPTC .ctex textures and synchronizes
+    /// GDScript platform checks inside the .pck via a lightweight overlay pack.
     /// </summary>
     public static bool LoadModPck(string pckPath, bool replaceFiles, int offset)
     {
         string modId = activeModId ?? Path.GetFileNameWithoutExtension(pckPath);
         ModCrashSentinel.UpdatePhase("检测与转换资源包PCK");
 
-        PckSanitizeResult pck = PckCompatSanitizer.PreparePck(modId, pckPath);
+        bool preferOverlay = replaceFiles && offset == 0;
+        PckSanitizeResult pck = PckCompatSanitizer.PreparePck(modId, pckPath, preferOverlay: preferOverlay);
         ModCompatEntry entry = ModControlStore.GetOrCreateReportEntry(modId);
         foreach (string action in pck.Actions)
             if (!entry.Actions.Contains(action))
@@ -223,13 +226,23 @@ public static class ModCompatibility
         foreach (string warning in pck.Warnings)
             if (!entry.Warnings.Contains(warning))
                 entry.Warnings.Add(warning);
-        entry.Rewrites += pck.TranscodedTextures;
-
-        if (pck.WasRewritten)
-            Log.Info($"[StS2Mono] AutoCompat loaded transcoded PCK for '{modId}' ({pck.TranscodedTextures} textures): {pck.LoadedPath}");
+        entry.Rewrites += pck.TranscodedTextures + pck.PatchedScripts;
 
         ModCrashSentinel.UpdatePhase("挂载资源包PCK");
-        return ProjectSettings.LoadResourcePack(pck.LoadedPath, replaceFiles, offset);
+        bool mounted = ProjectSettings.LoadResourcePack(pck.LoadedPath, replaceFiles, offset);
+        if (mounted && pck.WasRewritten && !string.IsNullOrEmpty(pck.OverlayPath) && File.Exists(pck.OverlayPath))
+        {
+            bool overlayOk = ProjectSettings.LoadResourcePack(pck.OverlayPath, true, 0);
+            Log.Info($"[StS2Mono] AutoCompat mounted PCK overlay for '{modId}' ({pck.TranscodedTextures} textures, {pck.PatchedScripts} scripts, ok={overlayOk}, cache={pck.FromCache}): {pck.OverlayPath}");
+            if (!overlayOk)
+                Log.Warn($"[StS2Mono] AutoCompat PCK overlay failed to mount for '{modId}': {pck.OverlayPath}");
+        }
+        else if (pck.WasRewritten)
+        {
+            Log.Info($"[StS2Mono] AutoCompat loaded adapted PCK for '{modId}' ({pck.TranscodedTextures} textures, {pck.PatchedScripts} scripts, cache={pck.FromCache}): {pck.LoadedPath}");
+        }
+
+        return mounted;
     }
 
     public static Assembly? ResolveSibling(ResolveEventArgs args)
@@ -309,6 +322,7 @@ public static class ModCompatibility
                 if (resolved != null)
                 {
                     CompatAssemblyBridge.RegisterLoadedAssembly(resolved, path);
+                    CompatGodotScriptRegistrar.TryRegisterAssemblyScripts(resolved);
                     Log.Info($"[StS2Mono] {requester.GetName().Name}: loaded dependency {resolved.FullName} from {rewrite.LoadedPath}");
                 }
                 return resolved;
