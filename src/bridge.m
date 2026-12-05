@@ -11,6 +11,7 @@
 // interpreter on the IL assemblies in Documents/dotnet.
 
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
 #include <arpa/inet.h>
@@ -45,9 +46,9 @@
 extern int monovm_initialize(int propertyCount, const char **propertyKeys, const char **propertyValues);
 extern int monovm_create_delegate(const char *assemblyName, const char *typeName, const char *methodName, void **delegate);
 
-// AOT image of System.Private.CoreLib, built with --aot=static,full,interp. Without
-// a JIT the interpreter takes its native<->managed trampolines from this image.
-extern void *mono_aot_module_System_Private_CoreLib_info;
+// AOT images compiled by build.sh (System.Private.CoreLib + hot BCL assemblies).
+extern void sts2mono_register_aot_modules(void);
+extern const size_t sts2mono_aot_module_count;
 
 // Added to Mono by mono/patch-mono.ps1: makes calls to one interpreted method run
 // another. StS2Mono.Harmony.dll applies Harmony patches with it.
@@ -56,6 +57,10 @@ extern int mono_interp_redirect_method(void *from, void *to);
 // Compiled from src/workshop/ (SwiftUI Steam Workshop & Mod Manager).
 extern int sts2mono_open_workshop_ui(int initialTab);
 extern int sts2mono_sync_workshop_mods(void);
+
+// Dynamic ProMotion CADisplayLink preferredFramesPerSecond sync (60 vs 120 Hz).
+__attribute__((visibility("default")))
+int sts2mono_set_preferred_fps(int fps);
 
 // Mono internals (mono/metadata/threads.c): the finalizer thread prints every
 // thread's managed stack to stdout ("Full thread dump").
@@ -230,10 +235,11 @@ static unsigned long long footprint_mb(void) {
 
 static void *memory_monitor(void *arg) {
     pthread_setname_np("StS2Mono memory");
+    unsigned int interval = verbose ? 10 : 30;
     for (;;) {
         blog("memory: footprint %llu MB, %zu MB left before iOS ends the app", footprint_mb(),
              os_proc_available_memory() >> 20);
-        sleep(10);
+        sleep(interval);
     }
     return NULL;
 }
@@ -419,14 +425,80 @@ static void *hang_watchdog(void *arg) {
     return NULL;
 }
 
+static volatile int desired_preferred_fps = 0;
+
+static BOOL apply_display_link_fps_in_view(UIView *view, Class gdtViewClass, NSInteger fps) {
+    if (gdtViewClass && [view isKindOfClass:gdtViewClass]) {
+        @try {
+            id dl = [view valueForKey:@"displayLink"];
+            if ([dl isKindOfClass:[CADisplayLink class]]) {
+                ((CADisplayLink *)dl).preferredFramesPerSecond = fps;
+                return YES;
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (apply_display_link_fps_in_view(sub, gdtViewClass, fps))
+            return YES;
+    }
+    return NO;
+}
+
+static void apply_preferred_fps_on_main(int fps) {
+    if (fps <= 0)
+        return;
+    NSInteger clamped = fps <= 30 ? 30 : (fps <= 60 ? 60 : 120);
+    Class gdtViewClass = NSClassFromString(@"GDTView");
+    BOOL applied = NO;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+            if (apply_display_link_fps_in_view(win, gdtViewClass, clamped)) {
+                applied = YES;
+                break;
+            }
+        }
+        if (applied)
+            break;
+    }
+    if (applied)
+        blog("CADisplayLink preferredFramesPerSecond set to %ld", (long)clamped);
+}
+
+__attribute__((visibility("default")))
+int sts2mono_set_preferred_fps(int fps) {
+    desired_preferred_fps = fps;
+    if (fps <= 0)
+        return 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        apply_preferred_fps_on_main(fps);
+    });
+    return 0;
+}
+
 static void start_hang_diagnostics(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         main_thread_port = mach_thread_self();
         CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(
-            kCFAllocatorDefault, kCFRunLoopAllActivities, true, 0,
+            kCFAllocatorDefault, kCFRunLoopBeforeWaiting, true, 0,
             ^(CFRunLoopObserverRef o, CFRunLoopActivity activity) { main_loop_seen = uptime_ns(); });
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
         main_loop_seen = uptime_ns();
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                          object:nil
+                                                           queue:NSOperationQueue.mainQueue
+                                                      usingBlock:^(NSNotification *note) {
+            int fps = desired_preferred_fps;
+            if (fps > 0) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
+                               dispatch_get_main_queue(), ^{
+                    apply_preferred_fps_on_main(desired_preferred_fps);
+                });
+            }
+        }];
     });
     pthread_t thread;
     if (pthread_create(&thread, NULL, hang_watchdog, NULL) == 0)
@@ -449,6 +521,9 @@ static const void *pinvoke_override(const char *libraryName, const char *entrypo
     if ((!strcmp(libraryName, "libcoreclr") || !strcmp(libraryName, "__Internal"))
         && !strcmp(entrypointName, "sts2mono_sync_workshop_mods"))
         return (const void *)sts2mono_sync_workshop_mods;
+    if ((!strcmp(libraryName, "libcoreclr") || !strcmp(libraryName, "__Internal"))
+        && !strcmp(entrypointName, "sts2mono_set_preferred_fps"))
+        return (const void *)sts2mono_set_preferred_fps;
     if (!strcmp(libraryName, "libSystem.Native") ||
         !strcmp(libraryName, "libSystem.IO.Compression.Native") ||
         !strcmp(libraryName, "libSystem.Security.Cryptography.Native.Apple")) {
@@ -526,14 +601,32 @@ int coreclr_initialize(const char *exePath, const char *appDomainFriendlyName,
     mono_set_signal_chaining(1);
     mono_set_crash_chaining(1);
 
-    // Read the .pdb files next to the assemblies, so exception stack traces
-    // carry file names and line numbers.
-    mono_debug_init(MONO_DEBUG_FORMAT_MONO);
-    // No inlining in the interpreter: every call keeps its own stack frame, and
-    // a redirected (patched) method can't be bypassed by an inlined copy.
-    setenv("MONO_INTERPRETER_OPTIONS", "-inline", 1);
+    // Only initialize Mono's debug symbol reader when verbose diagnostics are enabled
+    // (release dotnet bundles strip .pdb files).
+    if (verbose)
+        mono_debug_init(MONO_DEBUG_FORMAT_MONO);
 
-    mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
+    // Selective interpreter inlining (patched in mono/patch-mono.ps1): hot BCL,
+    // SmartFormat, and GodotSharp math/interop helpers inline normally, while game
+    // (sts2), mod, and Godot reference classes are never inlined so every Harmony
+    // redirect stays 100% intact. Allow an escape hatch via Documents/dotnet/noinline.
+    char noinline_flag[1100];
+    snprintf(noinline_flag, sizeof noinline_flag, "%s/noinline", dotnet_dir);
+    if (access(noinline_flag, F_OK) == 0) {
+        setenv("MONO_INTERPRETER_OPTIONS", "-inline", 1);
+        blog("interpreter inlining globally disabled via noinline flag");
+    } else {
+        unsetenv("MONO_INTERPRETER_OPTIONS");
+        setenv("STS2MONO_SELECTIVE_INLINE", "1", 1);
+    }
+
+    // Larger SGen nursery (16 MB) + concurrent major collector to eliminate frequent
+    // stop-the-world GC micro-stutters during combat and heavy mod usage.
+    setenv("MONO_GC_PARAMS", "nursery-size=16m,major=marksweep-conc", 0);
+
+    sts2mono_register_aot_modules();
+    blog("registered %zu AOT modules (selective inline=%s)", sts2mono_aot_module_count,
+         getenv("STS2MONO_SELECTIVE_INLINE") ? "on" : "off");
     mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP);
 
     int rc = monovm_initialize((int)(sizeof keys / sizeof keys[0]), keys, values);
@@ -646,13 +739,15 @@ static void bridge_load(void) {
         start_hang_diagnostics();
 
         // Keep stdout/stderr (Mono's own messages, Console.WriteLine) for debugging.
+        // Use 16 KB full buffering in release mode to avoid per-line flash sync stalls;
+        // keep line buffering when verbose diagnostics are enabled.
         NSString *console = [dotnet stringByAppendingPathComponent:@"console.log"];
         int fd = open(console.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
         if (fd >= 0) {
             dup2(fd, STDOUT_FILENO);
             dup2(fd, STDERR_FILENO);
             close(fd);
-            setvbuf(stdout, NULL, _IOLBF, 0);
+            setvbuf(stdout, NULL, verbose ? _IOLBF : _IOFBF, verbose ? 0 : 16384);
         }
     }
 }

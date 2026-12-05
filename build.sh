@@ -49,8 +49,14 @@ chmod +x "$MONO_BUILD/cross/"* # build artifacts lose the executable bit
 
 # The interpreter cannot create native<->managed trampolines without a JIT, so
 # CoreLib is AOT-compiled with interpreter support, the way .NET for iOS does it.
-echo "::group::AOT-compile System.Private.CoreLib"
+# We also AOT-compile hot BCL assemblies that mods never Harmony-patch (LINQ,
+# collections, JSON, Regex, Memory, Numerics, etc.) so hot game/mod code gets
+# native arm64 performance for BCL operations while game/mod code stays 100% patchable.
+echo "::group::AOT-compile System.Private.CoreLib and hot BCL assemblies"
 mkdir -p "$WORK/aot-out"
+AOT_OBJS=()
+AOT_SYMS=()
+
 AOT_ARGS="static,asmonly,direct-icalls,full,interp,mtriple=arm64-ios"
 AOT_ARGS+=",ntrampolines=16384,nrgctx-trampolines=16384,nimt-trampolines=2048"
 AOT_ARGS+=",ngsharedvt-trampolines=16384,nftnptr-arg-trampolines=8192,nunbox-arbitrary-trampolines=4096"
@@ -58,6 +64,59 @@ AOT_ARGS+=",outfile=$WORK/aot-out/System.Private.CoreLib.dll.s"
 "$AOT" --version || true
 MONO_PATH="$NATIVE:$LIB" "$AOT" --aot="$AOT_ARGS" "$NATIVE/System.Private.CoreLib.dll"
 "$CC" "${CFLAGS[@]}" -c "$WORK/aot-out/System.Private.CoreLib.dll.s" -o "$WORK/aot-out/System.Private.CoreLib.o"
+AOT_OBJS+=("$WORK/aot-out/System.Private.CoreLib.o")
+AOT_SYMS+=("mono_aot_module_System_Private_CoreLib_info")
+
+EXTRA_AOT_DLLS=(
+    System.Linq.dll
+    System.Collections.dll
+    System.Collections.Concurrent.dll
+    System.Collections.Immutable.dll
+    System.Collections.Specialized.dll
+    System.Collections.NonGeneric.dll
+    System.Text.Json.dll
+    System.Text.RegularExpressions.dll
+    System.Memory.dll
+    System.Numerics.Vectors.dll
+    System.Runtime.Numerics.dll
+    System.Private.Uri.dll
+    System.ObjectModel.dll
+    System.ComponentModel.Primitives.dll
+    System.Text.Encodings.Web.dll
+    System.Threading.Channels.dll
+)
+for dll in "${EXTRA_AOT_DLLS[@]}"; do
+    src_dll="$LIB/$dll"
+    [ -f "$src_dll" ] || { echo "missing BCL assembly for AOT: $src_dll" >&2; exit 1; }
+    base="${dll%.dll}"
+    asm_out="$WORK/aot-out/${dll}.s"
+    obj_out="$WORK/aot-out/${base}.o"
+    echo "AOT-compiling $dll..."
+    MONO_PATH="$NATIVE:$LIB" "$AOT" \
+        --aot="static,asmonly,direct-icalls,full,interp,mtriple=arm64-ios,outfile=$asm_out" \
+        "$src_dll"
+    "$CC" "${CFLAGS[@]}" -c "$asm_out" -o "$obj_out"
+    sym="$(nm -gU "$obj_out" | awk '$3 ~ /^_mono_aot_module_.*_info$/ { sub(/^_/, "", $3); print $3; exit }')"
+    [ -n "$sym" ] || { echo "failed to find mono_aot_module_*_info symbol in $obj_out" >&2; exit 1; }
+    AOT_OBJS+=("$obj_out")
+    AOT_SYMS+=("$sym")
+done
+
+{
+    echo '#include <stddef.h>'
+    echo 'extern void mono_aot_register_module(void **aot_info);'
+    for sym in "${AOT_SYMS[@]}"; do
+        echo "extern void *${sym};"
+    done
+    echo "const size_t sts2mono_aot_module_count = ${#AOT_SYMS[@]};"
+    echo 'void sts2mono_register_aot_modules(void) {'
+    for sym in "${AOT_SYMS[@]}"; do
+        echo "    mono_aot_register_module((void **)${sym});"
+    done
+    echo '}'
+} > "$WORK/aot_modules.c"
+"$CC" "${CFLAGS[@]}" -O2 -c "$WORK/aot_modules.c" -o "$WORK/aot_modules.o"
+echo "Compiled ${#AOT_SYMS[@]} AOT modules"
 echo "::endgroup::"
 
 # P/Invokes into these libraries are answered from a lookup table instead of
@@ -123,7 +182,7 @@ echo "::group::compile and link"
 
 SWIFT_TOOLCHAIN_LIB="$(dirname "$SWIFTC")/../lib/swift/iphoneos"
 "$CC" "${CFLAGS[@]}" -dynamiclib -o "$OUT/StS2Mono.dylib" -install_name @rpath/StS2Mono.dylib \
-    "$WORK/bridge.o" "$WORK/native_syms.o" "$WORK/aot-out/System.Private.CoreLib.o" \
+    "$WORK/bridge.o" "$WORK/native_syms.o" "$WORK/aot_modules.o" "${AOT_OBJS[@]}" \
     "$WORK/workshop_swift.o" "${WORKSHOP_C_OBJS[@]}" \
     "$MONO_LIB/libmonosgen-2.0.a" \
     "$MONO_LIB/libmono-component-marshal-ilgen-static.a" \
@@ -133,16 +192,16 @@ SWIFT_TOOLCHAIN_LIB="$(dirname "$SWIFTC")/../lib/swift/iphoneos"
     "${NATIVE_LIBS[@]}" \
     -L "$SDK/usr/lib/swift" -L "$SWIFT_TOOLCHAIN_LIB" -Wl,-rpath,/usr/lib/swift \
     -framework Foundation -framework Security -framework CryptoKit -framework Network -framework UIKit \
-    -framework SwiftUI -framework Combine -framework CoreImage -framework WebKit \
+    -framework QuartzCore -framework SwiftUI -framework Combine -framework CoreImage -framework WebKit \
     -lc++ -lz -llzma -lcompression -liconv
 codesign --force --sign - "$OUT/StS2Mono.dylib"
 echo "::endgroup::"
 
 echo "::group::check the result"
 otool -L "$OUT/StS2Mono.dylib"
-EXPORTS="$(nm -gU "$OUT/StS2Mono.dylib" | grep -E ' _(coreclr_initialize|coreclr_create_delegate|mono_aot_module_System_Private_CoreLib_info|mono_interp_redirect_method|sts2mono_open_workshop_ui|sts2mono_sync_workshop_mods)$')"
+EXPORTS="$(nm -gU "$OUT/StS2Mono.dylib" | grep -E ' _(coreclr_initialize|coreclr_create_delegate|mono_aot_module_System_Private_CoreLib_info|mono_interp_redirect_method|sts2mono_open_workshop_ui|sts2mono_sync_workshop_mods|sts2mono_set_preferred_fps)$')"
 echo "$EXPORTS"
-[ "$(echo "$EXPORTS" | wc -l)" -eq 6 ] || { echo "missing exports" >&2; exit 1; }
+[ "$(echo "$EXPORTS" | wc -l)" -eq 7 ] || { echo "missing exports" >&2; exit 1; }
 echo "::endgroup::"
 
 # The managed side must be this exact CoreLib: the AOT image is tied to it.

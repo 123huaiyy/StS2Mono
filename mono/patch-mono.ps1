@@ -18,6 +18,9 @@ param(
 #     turn their Harmony patches off on iOS keep them (see transform.c, mods).
 #  8. A call from a mod to a game method whose signature changed between game
 #     versions is adapted instead of failing (see transform.c, drift).
+#  9. Selective interpreter inlining: allow inlining BCL/SmartFormat/GodotSharp
+#     math & interop helpers while NEVER inlining game (sts2), mod, or patchable
+#     Godot reference classes so Harmony detours are never bypassed.
 # Every anchor must occur exactly once, so a changed upstream file fails loudly.
 
 $ErrorActionPreference = "Stop"
@@ -167,6 +170,69 @@ interp_generate_mae_throw (TransformData *td, MonoMethod *method, MonoMethod *ta
     @(
         "${T}${T}${T}${T}if (!mono_method_can_access_method (method, m))`n${T}${T}${T}${T}${T}interp_generate_mae_throw (td, method, m);",
         "${T}${T}${T}${T}if (STS2MONO_CHECK_ACCESS && !mono_method_can_access_method (method, m))`n${T}${T}${T}${T}${T}interp_generate_mae_throw (td, method, m);"
+    ),
+    @(
+        "static gboolean`ninterp_method_check_inlining (TransformData *td, MonoMethod *method, MonoMethodSignature *csignature)`n{`n${T}MonoMethodHeaderSummary header;`n`n${T}if (td->disable_inlining)`n${T}${T}return FALSE;",
+        @"
+#include <mono/metadata/image-internals.h>
+
+/*
+ * StS2Mono: selective interpreter inlining (allowlist).
+ * Allows inlining hot BCL, SmartFormat, GameFixes, and GodotSharp math/value/interop
+ * helpers without ever inlining game (sts2), mod, test, or Godot reference-class
+ * methods (such as PackedScene.Instantiate), so Harmony redirects are never bypassed.
+ */
+static gboolean
+sts2mono_can_inline_method (MonoMethod *method)
+{
+${T}if (!method || !method->klass || method->dynamic || method->wrapper_type != MONO_WRAPPER_NONE)
+${T}${T}return FALSE;
+${T}MonoClass *klass = method->klass;
+${T}MonoImage *image = m_class_get_image (klass);
+${T}if (!image || image_is_dynamic (image))
+${T}${T}return FALSE;
+${T}const char *file = mono_image_get_filename (image);
+${T}if (file && (strstr (file, "/Documents/mods/") || strstr (file, ".app/mods/")))
+${T}${T}return FALSE;
+${T}const char *aname = mono_image_get_name (image);
+${T}if (!aname)
+${T}${T}return FALSE;
+${T}if (!strncmp (aname, "System.", 7) ||
+${T}    !strcmp (aname, "mscorlib") ||
+${T}    !strcmp (aname, "netstandard") ||
+${T}    !strcmp (aname, "Microsoft.CSharp") ||
+${T}    !strcmp (aname, "SmartFormat") ||
+${T}    !strcmp (aname, "SmartFormat.ZString") ||
+${T}    !strcmp (aname, "StS2Mono.GameFixes"))
+${T}${T}return TRUE;
+${T}if (!strcmp (aname, "GodotSharp")) {
+${T}${T}if (m_class_is_valuetype (klass))
+${T}${T}${T}return TRUE;
+${T}${T}const char *ns = m_class_get_name_space (klass);
+${T}${T}const char *cn = m_class_get_name (klass);
+${T}${T}if (ns && (!strcmp (ns, "Godot.NativeInterop") ||
+${T}${T}           !strcmp (ns, "Godot.Bridge") ||
+${T}${T}           !strcmp (ns, "Godot.Collections")))
+${T}${T}${T}return TRUE;
+${T}${T}if (cn && (!strcmp (cn, "Mathf") || !strcmp (cn, "Colors")))
+${T}${T}${T}return TRUE;
+${T}${T}if (cn && !strcmp (cn, "GodotObject") && method->name && !strcmp (method->name, "GetPtr"))
+${T}${T}${T}return TRUE;
+${T}}
+${T}return FALSE;
+}
+
+static gboolean
+interp_method_check_inlining (TransformData *td, MonoMethod *method, MonoMethodSignature *csignature)
+{
+${T}MonoMethodHeaderSummary header;
+
+${T}if (td->disable_inlining)
+${T}${T}return FALSE;
+
+${T}if (!sts2mono_can_inline_method (method))
+${T}${T}return FALSE;
+"@.Replace("`r`n", "`n").TrimEnd("`n")
     )
 )
 

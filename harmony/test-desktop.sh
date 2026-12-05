@@ -30,9 +30,11 @@ cp "$ROOT/work/harmonytest-driftmod/StS2Mono.HarmonyTest.DriftMod.dll" "$APP/Doc
 
 # Once for each way MonoMod can make Harmony's replacement methods: a DynamicMethod
 # (the default), or a method in a generated assembly (MethodBuilder, Cecil).
+# Run WITHOUT -inline to prove StS2Mono's selective inlining allowlist keeps every
+# Harmony redirect intact while still inlining hot BCL/math helpers.
 for generator in "" mb cecil; do
-    echo "::group::replacements by the ${generator:-default} generator"
+    echo "::group::replacements by the ${generator:-default} generator (selective inline)"
     if [ -n "$generator" ]; then export MONOMOD_DMDType="$generator"; else unset MONOMOD_DMDType; fi
-    MONO_ENV_OPTIONS="--interpreter" MONO_INTERPRETER_OPTIONS="-inline" "$APP/StS2Mono.HarmonyTest"
+    MONO_ENV_OPTIONS="--interpreter" "$APP/StS2Mono.HarmonyTest"
     echo "::endgroup::"
 done
