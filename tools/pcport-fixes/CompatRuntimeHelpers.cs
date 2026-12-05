@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using Godot;
+using HarmonyLib;
 using MegaCrit.Sts2.Core.Bindings.MegaSpine;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.ValueProps;
@@ -814,5 +816,401 @@ public static class CompatRenderingShims
         }
 
         return rd.TextureCreate(format, view, data);
+    }
+}
+
+/// <summary>
+/// Runtime Harmony compatibility bridge for mods targeting legacy game overloads superseded in
+/// v0.113+/v0.114 (for example, CreatureCmd.Damage(..., IEnumerable&lt;Creature&gt;, ...) which
+/// AttackCommand bypasses in favor of CreatureCmd.Damage(..., IEnumerable&lt;DamageTargetData&gt;, ...)).
+/// </summary>
+public static class CompatHarmonyBridge
+{
+    private static readonly OpCode[] SingleByteOpCodes = new OpCode[256];
+    private static readonly OpCode[] TwoByteOpCodes = new OpCode[256];
+
+    static CompatHarmonyBridge()
+    {
+        foreach (FieldInfo field in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (field.GetValue(null) is not OpCode op)
+                continue;
+            ushort val = unchecked((ushort)op.Value);
+            if (val < 0x100)
+                SingleByteOpCodes[val] = op;
+            else if ((val & 0xFF00) == 0xFE00)
+                TwoByteOpCodes[val & 0xFF] = op;
+        }
+    }
+
+    public static MethodInfo? PatchDamageCompat(
+        Harmony harmony,
+        MethodBase original,
+        HarmonyMethod? prefix = null,
+        HarmonyMethod? postfix = null,
+        HarmonyMethod? transpiler = null,
+        HarmonyMethod? finalizer = null)
+    {
+        ArgumentNullException.ThrowIfNull(harmony);
+
+        MethodBase target = original;
+        if (TryResolveModernDamageTarget(harmony, original, prefix, postfix, transpiler, finalizer, out MethodInfo? modernTarget)
+            && modernTarget != null)
+        {
+            target = modernTarget;
+            string patchDesc = DescribePatches(prefix, postfix, finalizer);
+            Console.WriteLine(
+                $"[StS2Mono] AutoCompat redirected legacy CreatureCmd.Damage(IEnumerable<Creature>) patch from '{harmony.Id}' ({patchDesc}) -> CreatureCmd.Damage(IEnumerable<DamageTargetData>)");
+        }
+
+        return harmony.Patch(target, prefix, postfix, transpiler, finalizer);
+    }
+
+    public static bool TryResolveModernDamageTarget(
+        Harmony? harmony,
+        MethodBase? original,
+        HarmonyMethod? prefix,
+        HarmonyMethod? postfix,
+        HarmonyMethod? transpiler,
+        HarmonyMethod? finalizer,
+        out MethodInfo? modernTarget)
+    {
+        modernTarget = null;
+        if (original is not MethodInfo origMi || !origMi.IsStatic || transpiler != null)
+            return false;
+
+        Type? declType = origMi.DeclaringType;
+        if (declType == null
+            || !string.Equals(declType.FullName, "MegaCrit.Sts2.Core.Commands.CreatureCmd", StringComparison.Ordinal)
+            || !string.Equals(origMi.Name, "Damage", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        ParameterInfo[] origParams = origMi.GetParameters();
+        if (origParams.Length != 8)
+            return false;
+
+        if (!IsEnumerableOf(origParams[1].ParameterType, "MegaCrit.Sts2.Core.Entities.Creatures.Creature"))
+            return false;
+
+        HarmonyMethod?[] patchMethods = { prefix, postfix, finalizer };
+        bool hasAnyPatch = false;
+        foreach (HarmonyMethod? hm in patchMethods)
+        {
+            if (hm == null)
+                continue;
+            if (hm.method == null || !IsPatchSafeForDamageTargetData(hm.method))
+                return false;
+            hasAnyPatch = true;
+        }
+        if (!hasAnyPatch)
+            return false;
+
+        MethodInfo? candidate = FindModernDamageOverload(declType, origParams);
+        if (candidate == null)
+            return false;
+
+        if (harmony != null && IsAlreadyPatchedByOwner(harmony.Id, candidate, prefix, postfix, finalizer))
+            return false;
+
+        modernTarget = candidate;
+        return true;
+    }
+
+    public static bool IsPatchSafeForDamageTargetData(MethodInfo patchMethod)
+    {
+        if (patchMethod == null)
+            return false;
+
+        ParameterInfo[] ps = patchMethod.GetParameters();
+        int argsParamIndex = -1;
+        for (int i = 0; i < ps.Length; i++)
+        {
+            ParameterInfo p = ps[i];
+            string? name = p.Name;
+            if (string.Equals(name, "targets", StringComparison.Ordinal)
+                || string.Equals(name, "__1", StringComparison.Ordinal)
+                || string.Equals(name, "__originalMethod", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            Type pt = p.ParameterType.IsByRef ? (p.ParameterType.GetElementType() ?? p.ParameterType) : p.ParameterType;
+            if (IsCreatureCollectionType(pt))
+                return false;
+
+            if (string.Equals(name, "__args", StringComparison.Ordinal))
+            {
+                if (pt != typeof(object[]))
+                    return false;
+                argsParamIndex = patchMethod.IsStatic ? i : i + 1;
+            }
+        }
+
+        if (argsParamIndex >= 0 && !DoesArgsUsageIgnoreElement1(patchMethod, argsParamIndex))
+            return false;
+
+        return true;
+    }
+
+    private static bool IsCreatureCollectionType(Type t)
+    {
+        if (t.IsArray)
+            return string.Equals(t.GetElementType()?.FullName, "MegaCrit.Sts2.Core.Entities.Creatures.Creature", StringComparison.Ordinal);
+
+        if (t.IsGenericType)
+        {
+            Type[] genArgs = t.GetGenericArguments();
+            if (genArgs.Length == 1
+                && string.Equals(genArgs[0].FullName, "MegaCrit.Sts2.Core.Entities.Creatures.Creature", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsEnumerableOf(Type type, string elementFullName)
+    {
+        if (!type.IsGenericType)
+            return false;
+        Type def = type.GetGenericTypeDefinition();
+        if (def != typeof(IEnumerable<>))
+            return false;
+        Type[] args = type.GetGenericArguments();
+        return args.Length == 1 && string.Equals(args[0].FullName, elementFullName, StringComparison.Ordinal);
+    }
+
+    private static MethodInfo? FindModernDamageOverload(Type creatureCmdType, ParameterInfo[] origParams)
+    {
+        foreach (MethodInfo m in creatureCmdType.GetMethods(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (!string.Equals(m.Name, "Damage", StringComparison.Ordinal))
+                continue;
+            ParameterInfo[] ps = m.GetParameters();
+            if (ps.Length != origParams.Length)
+                continue;
+            if (!IsEnumerableOf(ps[1].ParameterType, "MegaCrit.Sts2.Core.Entities.Creatures.DamageTargetData"))
+                continue;
+
+            bool othersMatch = true;
+            for (int i = 0; i < ps.Length; i++)
+            {
+                if (i == 1)
+                    continue;
+                if (ps[i].ParameterType != origParams[i].ParameterType)
+                {
+                    othersMatch = false;
+                    break;
+                }
+            }
+            if (othersMatch)
+                return m;
+        }
+        return null;
+    }
+
+    private static bool IsAlreadyPatchedByOwner(
+        string ownerId,
+        MethodInfo target,
+        HarmonyMethod? prefix,
+        HarmonyMethod? postfix,
+        HarmonyMethod? finalizer)
+    {
+        try
+        {
+            Patches? info = Harmony.GetPatchInfo(target);
+            if (info == null)
+                return false;
+
+            if (prefix?.method != null && info.Prefixes.Any(p => p.owner == ownerId && p.PatchMethod == prefix.method))
+                return true;
+            if (postfix?.method != null && info.Postfixes.Any(p => p.owner == ownerId && p.PatchMethod == postfix.method))
+                return true;
+            if (finalizer?.method != null && info.Finalizers.Any(p => p.owner == ownerId && p.PatchMethod == finalizer.method))
+                return true;
+        }
+        catch
+        {
+            // Ignore metadata inspection failures.
+        }
+        return false;
+    }
+
+    private static string DescribePatches(HarmonyMethod? prefix, HarmonyMethod? postfix, HarmonyMethod? finalizer)
+    {
+        var names = new List<string>(3);
+        if (prefix?.method != null) names.Add($"prefix={prefix.method.DeclaringType?.Name}.{prefix.method.Name}");
+        if (postfix?.method != null) names.Add($"postfix={postfix.method.DeclaringType?.Name}.{postfix.method.Name}");
+        if (finalizer?.method != null) names.Add($"finalizer={finalizer.method.DeclaringType?.Name}.{finalizer.method.Name}");
+        return string.Join(", ", names);
+    }
+
+    /// <summary>
+    /// Verifies conservatively that every use of <c>object[] __args</c> in <paramref name="method"/>
+    /// is limited to null/length checks or constant-index reads other than index 1 (targets/targetData),
+    /// and never mutates elements or passes the array out to another method/field/local.
+    /// </summary>
+    private static bool DoesArgsUsageIgnoreElement1(MethodInfo method, int argsParamIndex)
+    {
+        byte[]? il;
+        try
+        {
+            il = method.GetMethodBody()?.GetILAsByteArray();
+        }
+        catch
+        {
+            return false;
+        }
+        if (il == null || il.Length == 0)
+            return false;
+
+        var instructions = new List<(OpCode Op, long IntArg)>(32);
+        int pos = 0;
+        while (pos < il.Length)
+        {
+            byte b = il[pos++];
+            OpCode op;
+            if (b == 0xFE)
+            {
+                if (pos >= il.Length)
+                    return false;
+                op = TwoByteOpCodes[il[pos++]];
+            }
+            else
+            {
+                op = SingleByteOpCodes[b];
+            }
+
+            if (op.Size == 0)
+                return false;
+
+            long intArg = 0;
+            switch (op.OperandType)
+            {
+                case OperandType.InlineNone:
+                    break;
+                case OperandType.ShortInlineBrTarget:
+                case OperandType.ShortInlineI:
+                    if (pos >= il.Length) return false;
+                    intArg = unchecked((sbyte)il[pos]);
+                    pos += 1;
+                    break;
+                case OperandType.ShortInlineVar:
+                    if (pos >= il.Length) return false;
+                    intArg = il[pos];
+                    pos += 1;
+                    break;
+                case OperandType.InlineVar:
+                    if (pos + 2 > il.Length) return false;
+                    intArg = BitConverter.ToUInt16(il, pos);
+                    pos += 2;
+                    break;
+                case OperandType.InlineI:
+                case OperandType.InlineBrTarget:
+                case OperandType.InlineField:
+                case OperandType.InlineMethod:
+                case OperandType.InlineSig:
+                case OperandType.InlineString:
+                case OperandType.InlineTok:
+                case OperandType.InlineType:
+                case OperandType.ShortInlineR:
+                    if (pos + 4 > il.Length) return false;
+                    intArg = BitConverter.ToInt32(il, pos);
+                    pos += 4;
+                    break;
+                case OperandType.InlineI8:
+                case OperandType.InlineR:
+                    if (pos + 8 > il.Length) return false;
+                    intArg = BitConverter.ToInt64(il, pos);
+                    pos += 8;
+                    break;
+                case OperandType.InlineSwitch:
+                    if (pos + 4 > il.Length) return false;
+                    int count = BitConverter.ToInt32(il, pos);
+                    if (count < 0 || pos + 4 + (long)count * 4 > il.Length) return false;
+                    pos += 4 + count * 4;
+                    break;
+                default:
+                    return false;
+            }
+
+            if (op != OpCodes.Nop)
+                instructions.Add((op, intArg));
+        }
+
+        for (int i = 0; i < instructions.Count; i++)
+        {
+            (OpCode op, long arg) = instructions[i];
+
+            // Reject taking address of or overwriting __args parameter.
+            if ((op == OpCodes.Ldarga_S || op == OpCodes.Ldarga || op == OpCodes.Starg_S || op == OpCodes.Starg)
+                && arg == argsParamIndex)
+            {
+                return false;
+            }
+
+            if (!IsLoadArg(op, arg, argsParamIndex))
+                continue;
+
+            if (i + 1 >= instructions.Count)
+                return false;
+
+            OpCode next = instructions[i + 1].Op;
+            // Safe Pattern 1: null/truthiness check or length read.
+            if (next == OpCodes.Brfalse || next == OpCodes.Brfalse_S
+                || next == OpCodes.Brtrue || next == OpCodes.Brtrue_S
+                || next == OpCodes.Ldlen
+                || next == OpCodes.Ldnull
+                || next == OpCodes.Ceq)
+            {
+                continue;
+            }
+
+            // Safe Pattern 2: constant element read __args[k] where k != 1.
+            if (TryGetConstantI4(instructions[i + 1], out int index)
+                && i + 2 < instructions.Count
+                && (instructions[i + 2].Op == OpCodes.Ldelem_Ref || instructions[i + 2].Op == OpCodes.Ldelem))
+            {
+                if (index == 1)
+                    return false;
+                continue;
+            }
+
+            // Any other usage (passing __args to a call, storing into local/field, dynamic index, stelem) -> reject.
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsLoadArg(OpCode op, long arg, int paramIndex)
+    {
+        if (op == OpCodes.Ldarg_0) return paramIndex == 0;
+        if (op == OpCodes.Ldarg_1) return paramIndex == 1;
+        if (op == OpCodes.Ldarg_2) return paramIndex == 2;
+        if (op == OpCodes.Ldarg_3) return paramIndex == 3;
+        if (op == OpCodes.Ldarg_S || op == OpCodes.Ldarg) return arg == paramIndex;
+        return false;
+    }
+
+    private static bool TryGetConstantI4((OpCode Op, long IntArg) ins, out int value)
+    {
+        OpCode op = ins.Op;
+        if (op == OpCodes.Ldc_I4_M1) { value = -1; return true; }
+        if (op == OpCodes.Ldc_I4_0) { value = 0; return true; }
+        if (op == OpCodes.Ldc_I4_1) { value = 1; return true; }
+        if (op == OpCodes.Ldc_I4_2) { value = 2; return true; }
+        if (op == OpCodes.Ldc_I4_3) { value = 3; return true; }
+        if (op == OpCodes.Ldc_I4_4) { value = 4; return true; }
+        if (op == OpCodes.Ldc_I4_5) { value = 5; return true; }
+        if (op == OpCodes.Ldc_I4_6) { value = 6; return true; }
+        if (op == OpCodes.Ldc_I4_7) { value = 7; return true; }
+        if (op == OpCodes.Ldc_I4_8) { value = 8; return true; }
+        if (op == OpCodes.Ldc_I4_S || op == OpCodes.Ldc_I4) { value = (int)ins.IntArg; return true; }
+        value = 0;
+        return false;
     }
 }

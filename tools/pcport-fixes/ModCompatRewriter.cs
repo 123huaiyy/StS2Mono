@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 8;
+    public const int EngineVersion = 9;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -155,7 +155,7 @@ public static class ModCompatRewriter
             edits += RewritePInvokes(modModule, result);
             edits += AdaptOldModelInheritance(modModule, gameModule, result);
             edits += RewriteDriftedCalls(modModule, gameModule, fixesModule, result);
-            edits += RewriteKnownFrameworks(modModule, fixesModule, result);
+            edits += RewriteKnownFrameworks(modModule, gameModule, fixesModule, result);
             edits += RewriteCrossPlatformIoAndDesktop(modModule, fixesModule, result);
             AuditMissingGameTypes(modModule, gameModule, result);
 
@@ -288,7 +288,7 @@ public static class ModCompatRewriter
             edits += RewritePInvokes(modModule, result);
             edits += AdaptOldModelInheritance(modModule, gameModule, result);
             edits += RewriteDriftedCalls(modModule, gameModule, fixesModule, result);
-            edits += RewriteKnownFrameworks(modModule, fixesModule, result);
+            edits += RewriteKnownFrameworks(modModule, gameModule, fixesModule, result);
             edits += RewriteCrossPlatformIoAndDesktop(modModule, fixesModule, result);
             AuditMissingGameTypes(modModule, gameModule, result);
 
@@ -1011,9 +1011,9 @@ public static class ModCompatRewriter
     }
 
     // -------------------------------------------------------------------------
-    // Pass 4: Known Framework Auto-Fixes (RitsuLib, 0Harmony)
+    // Pass 4: Known Framework Auto-Fixes (RitsuLib, 0Harmony, Legacy Damage Hook)
     // -------------------------------------------------------------------------
-    private static int RewriteKnownFrameworks(ModuleDefinition mod, ModuleDefinition fixes, CompatRewriteResult report)
+    private static int RewriteKnownFrameworks(ModuleDefinition mod, ModuleDefinition game, ModuleDefinition fixes, CompatRewriteResult report)
     {
         int edits = 0;
 
@@ -1062,7 +1062,87 @@ public static class ModCompatRewriter
             }
         }
 
+        // 4C. Adapt legacy CreatureCmd.Damage(..., IEnumerable<Creature>, ...) Harmony patches to v0.113+/v0.114's
+        // CreatureCmd.Damage(..., IEnumerable<DamageTargetData>, ...) core overload (which AttackCommand now calls directly).
+        // Skip mods that already reference DamageTargetData directly.
+        bool gameHasDamageTargetData = game.GetType("MegaCrit.Sts2.Core.Entities.Creatures.DamageTargetData") != null;
+        bool modKnowsDamageTargetData = mod.GetTypeReferences().Any(tr =>
+            string.Equals(tr.Name, "DamageTargetData", StringComparison.Ordinal));
+        if (gameHasDamageTargetData && !modKnowsDamageTargetData)
+        {
+            MethodReference? patchDamageCompatRef = null;
+            int damageHookEdits = 0;
+            foreach (TypeDefinition type in AllTypes(mod.Types))
+            {
+                if (!TypeTargetsLegacyCreatureCmdDamage(type))
+                    continue;
+
+                foreach (MethodDefinition method in type.Methods)
+                {
+                    if (!method.HasBody)
+                        continue;
+
+                    foreach (Instruction ins in method.Body.Instructions)
+                    {
+                        if (ins.OpCode != OpCodes.Callvirt && ins.OpCode != OpCodes.Call)
+                            continue;
+                        if (ins.Operand is not MethodReference mr)
+                            continue;
+                        if (!string.Equals(mr.DeclaringType?.FullName, "HarmonyLib.Harmony", StringComparison.Ordinal)
+                            || !string.Equals(mr.Name, "Patch", StringComparison.Ordinal)
+                            || !mr.HasThis
+                            || mr.Parameters.Count != 5)
+                        {
+                            continue;
+                        }
+
+                        patchDamageCompatRef ??= ImportFixMethod(mod, fixes, "StS2Mono.GameFixes.CompatHarmonyBridge", "PatchDamageCompat");
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = patchDamageCompatRef;
+                        damageHookEdits++;
+                    }
+                }
+            }
+
+            if (damageHookEdits > 0)
+            {
+                edits += damageHookEdits;
+                report.Actions.Add("已自动适配旧版 CreatureCmd.Damage(IEnumerable<Creature>) Harmony 补丁至 v0.114 DamageTargetData 核心重载");
+            }
+        }
+
         return edits;
+    }
+
+    private static bool TypeTargetsLegacyCreatureCmdDamage(TypeDefinition type)
+    {
+        bool hasCreatureCmd = false;
+        bool hasDamageLiteral = false;
+        bool hasCreatureEnumerable = false;
+
+        foreach (MethodDefinition method in type.Methods)
+        {
+            if (!method.HasBody)
+                continue;
+            foreach (Instruction ins in method.Body.Instructions)
+            {
+                if (ins.OpCode == OpCodes.Ldstr && ins.Operand is string s)
+                {
+                    if (string.Equals(s, "Damage", StringComparison.Ordinal))
+                        hasDamageLiteral = true;
+                }
+                else if (ins.OpCode == OpCodes.Ldtoken && ins.Operand is TypeReference tr)
+                {
+                    string full = tr.FullName;
+                    if (string.Equals(full, "MegaCrit.Sts2.Core.Commands.CreatureCmd", StringComparison.Ordinal))
+                        hasCreatureCmd = true;
+                    else if (string.Equals(full, "System.Collections.Generic.IEnumerable`1<MegaCrit.Sts2.Core.Entities.Creatures.Creature>", StringComparison.Ordinal))
+                        hasCreatureEnumerable = true;
+                }
+            }
+        }
+
+        return hasCreatureCmd && hasDamageLiteral && hasCreatureEnumerable;
     }
 
     // -------------------------------------------------------------------------
