@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 9;
+    public const int EngineVersion = 10;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -40,8 +40,15 @@ public static class ModCompatRewriter
 
     private static readonly HashSet<string> SafeDesktopPInvokeModules = new(StringComparer.OrdinalIgnoreCase)
     {
+        // Windows desktop shell / UI / multimedia / COM helpers
         "user32", "winmm", "shell32", "dwmapi", "gdi32", "uxtheme", "shlwapi",
         "advapi32", "comdlg32", "ole32", "oleaut32", "psapi", "dbghelp",
+        // Linux desktop GLib / GIO / GTK / D-Bus / X11 / Wayland helpers (e.g. RitsuLib file thumbnails)
+        "libgio-2.0", "libglib-2.0", "libgobject-2.0",
+        "libgtk-3", "libgtk-4", "libgdk-3", "libgdk_pixbuf-2.0", "libdbus-1",
+        "libX11", "libXext", "libXrandr", "libXfixes", "libXi", "libwayland-client",
+        // macOS desktop frameworks
+        "AppKit", "Carbon", "ApplicationServices",
     };
 
     private static readonly HashSet<string> SafeKernel32Stubs = new(StringComparer.OrdinalIgnoreCase)
@@ -375,7 +382,14 @@ public static class ModCompatRewriter
                     StubPInvokeMethod(mod, method);
                     edits++;
                     if (reportedNative.Add("stub:" + normalizedModule))
-                        report.Actions.Add($"已将 Windows 原生调用 {rawModule} 替换为 iOS 安全垫片");
+                    {
+                        string platformLabel = rawModule.Contains(".so", StringComparison.OrdinalIgnoreCase)
+                            ? "Linux 桌面"
+                            : rawModule.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase)
+                                ? "macOS 桌面"
+                                : "Windows ";
+                        report.Actions.Add($"已将 {platformLabel}原生调用 {rawModule} 替换为 iOS 安全垫片");
+                    }
                 }
                 else
                 {
@@ -1543,11 +1557,32 @@ public static class ModCompatRewriter
     {
         string name = Path.GetFileName(moduleName.Trim());
         if (name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-            name = name[..^4];
-        else if (name.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase))
-            name = name[..^6];
-        else if (name.EndsWith(".so", StringComparison.OrdinalIgnoreCase))
-            name = name[..^3];
+            return name[..^4];
+        if (name.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase))
+            return name[..^6];
+        if (name.EndsWith(".so", StringComparison.OrdinalIgnoreCase))
+            return name[..^3];
+
+        // Handle versioned Linux ELF SONAMEs such as libgio-2.0.so.0, libdl.so.2, libX11.so.6.4.0.
+        int soIdx = name.IndexOf(".so.", StringComparison.OrdinalIgnoreCase);
+        if (soIdx > 0)
+        {
+            ReadOnlySpan<char> suffix = name.AsSpan(soIdx + 4);
+            if (!suffix.IsEmpty)
+            {
+                bool allVerChars = true;
+                foreach (char c in suffix)
+                {
+                    if (!char.IsAsciiDigit(c) && c != '.')
+                    {
+                        allVerChars = false;
+                        break;
+                    }
+                }
+                if (allVerChars)
+                    return name[..soIdx];
+            }
+        }
         return name;
     }
 
@@ -2115,6 +2150,10 @@ public static class ModCompatRewriter
                 list.Add(il.Create(OpCodes.Ldc_I4_0));
                 list.Add(il.Create(OpCodes.Conv_I));
                 return list;
+            case MetadataType.Pointer:
+                list.Add(il.Create(OpCodes.Ldc_I4_0));
+                list.Add(il.Create(OpCodes.Conv_U));
+                return list;
             default:
                 if (!type.IsValueType)
                 {
@@ -2164,6 +2203,13 @@ public static class ModCompatRewriter
 
     private static void EmitDefaultForByRef(ModuleDefinition mod, MethodBody body, ILProcessor il, TypeReference elemType)
     {
+        if (elemType is PointerType || elemType.MetadataType == MetadataType.Pointer)
+        {
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Conv_U);
+            il.Emit(OpCodes.Stind_I);
+            return;
+        }
         if (!elemType.IsValueType)
         {
             il.Emit(OpCodes.Ldnull);
